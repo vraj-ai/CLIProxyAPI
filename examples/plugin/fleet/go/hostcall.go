@@ -47,24 +47,31 @@ var callHost = func(method string, payload []byte) ([]byte, error) {
 // hostHTTPRequest is the host.http.do wire shape — the host decodes lowercase
 // keys, not the pluginapi.HTTPRequest Go field names.
 type hostHTTPRequest struct {
-	Method  string      `json:"method"`
-	URL     string      `json:"url"`
-	Headers http.Header `json:"headers,omitempty"`
-	Body    []byte      `json:"body,omitempty"`
+	HostCallbackID string      `json:"host_callback_id,omitempty"`
+	Method         string      `json:"method"`
+	URL            string      `json:"url"`
+	Headers        http.Header `json:"headers,omitempty"`
+	Body           []byte      `json:"body,omitempty"`
 }
 
 const (
+	// Private request metadata, never forwarded as an HTTP header.
+	callbackMetadata       = ":fleet-callback-id"
 	proxyManagementBaseURL = "http://127.0.0.1:8317"
 	proxyAPIKeysURL        = proxyManagementBaseURL + "/v0/management/api-keys"
 	proxyServedModelsURL   = proxyManagementBaseURL + "/v0/management/served-models"
 )
 
 var hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+	var callbackID string
 	method := pluginabi.MethodHostHTTPDo
 	switch req.URL {
 	case proxyAPIKeysURL, proxyServedModelsURL:
 		// The host constructs the listener URL and uses its dedicated loopback transport.
 		method = "host.http.do_fleet_management"
+		if req.Method == http.MethodGet {
+			callbackID = req.Headers.Get(callbackMetadata)
+		}
 		req.URL = strings.TrimPrefix(req.URL, proxyManagementBaseURL)
 		req.Headers = http.Header{
 			"Authorization":    req.Headers.Values("Authorization"),
@@ -78,7 +85,8 @@ var hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) 
 		}
 	}
 	raw, err := json.Marshal(hostHTTPRequest{
-		Method: req.Method, URL: req.URL, Headers: req.Headers, Body: req.Body,
+		HostCallbackID: callbackID,
+		Method:         req.Method, URL: req.URL, Headers: req.Headers, Body: req.Body,
 	})
 	if err != nil {
 		return nil, err

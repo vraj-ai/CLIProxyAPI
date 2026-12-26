@@ -397,9 +397,18 @@ func handleMethod(method string, request []byte) (out []byte, err error) {
 			{"Path":"/router","Menu":"","Description":"Legacy route to the Fleet console."}
 		]}`)
 	case "management.handle":
-		var req pluginapi.ManagementRequest
-		_ = json.Unmarshal(request, &req)
-		return managementDispatch(&req)
+		var req struct {
+			pluginapi.ManagementRequest
+			HostCallbackID string `json:"host_callback_id"`
+		}
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, err
+		}
+		if req.Headers == nil {
+			req.Headers = make(http.Header)
+		}
+		req.Headers.Set(callbackMetadata, req.HostCallbackID)
+		return managementDispatch(&req.ManagementRequest)
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method), nil
 	}

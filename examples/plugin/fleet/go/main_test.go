@@ -109,6 +109,28 @@ func TestRegistrationDetectsLiteralTildePolicy(t *testing.T) {
 	if state.policyPath != path || modelFeatureEnabled(state.config, "gpt-x", featureCaveman) {
 		t.Fatal("lost existing literal-path override")
 	}
+	target := filepath.Join(home, "logs", "policies.json")
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	edit := `{"model":"gpt-x","feature":"caveman","value":true}`
+	out, err := setModelFeature([]byte(edit))
+	var env envelope
+	var resp pluginapi.ManagementResponse
+	if err != nil || json.Unmarshal(out, &env) != nil || json.Unmarshal(env.Result, &resp) != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatal("edit while migration was pending did not report a conflict")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("edit recreated the literal path")
+	}
+	check(http.StatusForbidden)
+	setModelFeatureOK(t, edit)
+	if err := os.Rename(target, path); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}

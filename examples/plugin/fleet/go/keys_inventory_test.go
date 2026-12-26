@@ -111,3 +111,23 @@ func TestFleetInventoryKeepsSavedGrantsWhenMembershipIsUnknown(t *testing.T) {
 		})
 	}
 }
+
+func TestInventoryReadForwardsOnlyHostCallbackID(t *testing.T) {
+	useGrantTestStore(t)
+	listProxyKeys = readProxyKeys
+	original := callHost
+	t.Cleanup(func() { callHost = original })
+	called := false
+	callHost = func(method string, payload []byte) ([]byte, error) {
+		called = true
+		var req hostHTTPRequest
+		if json.Unmarshal(payload, &req) != nil || req.HostCallbackID != "outer" || req.Headers.Get(callbackMetadata) != "" {
+			t.Fatal("management GET lost or exposed the callback ID")
+		}
+		return nil, fmt.Errorf("fixture")
+	}
+	_, err := handleMethod("management.handle", []byte(`{"Method":"GET","Path":"/v0/management/fleet/keys","host_callback_id":"outer","Headers":{":fleet-callback-id":["untrusted"]}}`))
+	if err != nil || !called {
+		t.Fatalf("dispatch failed: %v", err)
+	}
+}

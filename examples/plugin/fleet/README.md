@@ -62,7 +62,7 @@ On upgrade, check the host's working directory for a literal `~/` directory
 if you configured `model_policies_path` with a leading tilde. Review the old
 file and move it to the corresponding home path before upgrading. An existing
 home file takes precedence. If only the literal file exists, Fleet
-continues using it until you move it. Unreadable or malformed policy files
+reads it but returns HTTP 409 for edits until you move it and reload configuration. Unreadable or malformed policy files
 keep grant interception registered and block model execution with HTTP 503
 until you repair the policy and reload configuration.
 

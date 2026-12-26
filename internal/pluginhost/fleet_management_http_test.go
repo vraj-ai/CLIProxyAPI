@@ -11,6 +11,7 @@ import (
 
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
@@ -138,5 +139,47 @@ func TestFleetManagementEndpointRejectsNonLoopbackBind(t *testing.T) {
 	host.SetFleetListener(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 8317}, nil)
 	if host.fleetListener.endpoint.Host != "" {
 		t.Fatal("callback accepted non-loopback listener")
+	}
+}
+
+func TestFleetManagementReadStopsWhenCallerDisconnects(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer local.Close()
+	defer close(release)
+	host := New()
+	host.SetFleetListener(local.Listener.Addr(), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, closeCallback := host.openCallbackContextForPlugin(ctx, "fleet")
+	defer closeCallback()
+	raw, _ := json.Marshal(rpcHostHTTPRequest{HostCallbackID: id, Method: http.MethodGet, URL: "/v0/management/api-keys"})
+	done := make(chan error, 1)
+	go func() {
+		_, err := host.callFleetManagement(withHostCallbackPluginID(context.Background(), "fleet"), raw)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loopback read never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("incomplete response returned success")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnected client left the callback reading")
 	}
 }
