@@ -47,6 +47,20 @@ type publicGrant struct {
 	CreatedAt  string   `json:"created_at"`
 	Live       bool     `json:"live"`
 	ModelCount int      `json:"model_count"`
+
+	liveUnknown bool
+}
+
+func (g publicGrant) MarshalJSON() ([]byte, error) {
+	type grantView publicGrant
+	var live *bool
+	if !g.liveUnknown {
+		live = &g.Live
+	}
+	return json.Marshal(struct {
+		grantView
+		Live *bool `json:"live"`
+	}{grantView: grantView(g), Live: live})
 }
 
 type legacyKeyView struct {

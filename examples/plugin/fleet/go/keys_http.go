@@ -5,15 +5,19 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	pluginapi "github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
-var listProxyKeys = func(h http.Header) ([]string, error) {
+var (
+	listProxyKeys = readProxyKeys
+	putProxyKeys  = writeProxyKeys
+)
+
+func readProxyKeys(h http.Header) ([]string, error) {
 	resp, err := hostHTTP(pluginapi.HTTPRequest{
 		Method:  http.MethodGet,
-		URL:     "http://127.0.0.1:8317/v0/management/api-keys",
+		URL:     proxyAPIKeysURL,
 		Headers: h,
 	})
 	if err != nil || resp == nil {
@@ -23,23 +27,24 @@ var listProxyKeys = func(h http.Header) ([]string, error) {
 		return nil, fmt.Errorf("proxy api-keys status %d", resp.StatusCode)
 	}
 	var wrap struct {
-		Keys []string `json:"api-keys"`
+		Keys json.RawMessage `json:"api-keys"`
 	}
-	if json.Unmarshal(resp.Body, &wrap) != nil {
+	var keys []string
+	if json.Unmarshal(resp.Body, &wrap) != nil || json.Unmarshal(wrap.Keys, &keys) != nil {
 		return nil, fmt.Errorf("proxy api-keys decode")
 	}
-	return wrap.Keys, nil
+	return keys, nil
 }
 
-var putProxyKeys = func(h http.Header, keys []string) error {
+func writeProxyKeys(h http.Header, keys []string) error {
 	body, err := json.Marshal(keys)
 	if err != nil {
 		return err
 	}
 	resp, err := hostHTTP(pluginapi.HTTPRequest{
 		Method:  http.MethodPut,
-		URL:     "http://127.0.0.1:8317/v0/management/api-keys",
-		Headers: withJSON(h),
+		URL:     proxyAPIKeysURL,
+		Headers: h,
 		Body:    body,
 	})
 	if err != nil || resp == nil {
@@ -51,15 +56,6 @@ var putProxyKeys = func(h http.Header, keys []string) error {
 	return nil
 }
 
-func withJSON(h http.Header) http.Header {
-	out := h.Clone()
-	if out == nil {
-		out = http.Header{}
-	}
-	out.Set("Content-Type", "application/json")
-	return out
-}
-
 func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	grantsMu.Lock()
 	store, err := loadGrantStore()
@@ -69,7 +65,11 @@ func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	}
 	proxyKeys, err := listProxyKeys(req.Headers)
 	if err != nil {
-		return jsonResp(map[string]string{"error": err.Error()}, http.StatusBadGateway)
+		return jsonResp(map[string]any{
+			"keys":                  publicGrants(store, nil),
+			"legacy":                []legacyKeyView{},
+			"live_status_available": false,
+		}, http.StatusOK)
 	}
 	granted := map[string]struct{}{}
 	for _, g := range store.Grants {
@@ -83,7 +83,11 @@ func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 		}
 		legacy = append(legacy, legacyKeyView{Index: i, Prefix: displayPrefix(k)})
 	}
-	return jsonResp(map[string]any{"keys": publicGrants(store, proxyKeys), "legacy": legacy}, http.StatusOK)
+	return jsonResp(map[string]any{
+		"keys":                  publicGrants(store, hashSet(proxyKeys)),
+		"legacy":                legacy,
+		"live_status_available": true,
+	}, http.StatusOK)
 }
 
 func keysCreateHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
@@ -331,26 +335,27 @@ func publicGrantsForHub(headers http.Header) []publicGrant {
 	}
 	proxyKeys, err := listProxyKeys(headers)
 	if err != nil {
-		return []publicGrant{}
+		return publicGrants(store, nil)
 	}
-	return publicGrants(store, proxyKeys)
+	return publicGrants(store, hashSet(proxyKeys))
 }
 
-func publicGrants(store fleetKeyStore, proxyKeys []string) []publicGrant {
-	live := hashSet(proxyKeys)
+func publicGrants(store fleetKeyStore, live map[string]struct{}) []publicGrant {
 	out := make([]publicGrant, 0, len(store.Grants))
 	for _, g := range store.Grants {
-		out = append(out, publicFromGrant(g, live))
+		grant := publicFromGrant(g, live)
+		grant.liveUnknown = live == nil
+		out = append(out, grant)
 	}
 	return out
 }
 
 func servedModels(headers http.Header) []string {
-	resp, err := hostHTTPTimeout(pluginapi.HTTPRequest{
+	resp, err := hostHTTP(pluginapi.HTTPRequest{
 		Method:  http.MethodGet,
-		URL:     "http://127.0.0.1:8317/v0/management/served-models",
+		URL:     proxyServedModelsURL,
 		Headers: headers,
-	}, 3*time.Second)
+	})
 	if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
 		return []string{}
 	}

@@ -155,6 +155,8 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 		return h.callHostModelStreamClose(request)
 	case pluginabi.MethodHostHTTPDo:
 		return h.callHostHTTPDo(ctx, request)
+	case "host.http.do_fleet_management":
+		return h.callFleetManagement(ctx, request)
 	case pluginabi.MethodHostHTTPDoStream:
 		return h.callHostHTTPDoStream(ctx, request)
 	case pluginabi.MethodHostHTTPOperationOpen:
