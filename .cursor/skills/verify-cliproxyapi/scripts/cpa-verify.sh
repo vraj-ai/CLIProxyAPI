@@ -49,7 +49,7 @@ YAML
 doctor() {
   local pid port; pid="$(st pid)"; port="$(st port)"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || die "no live instance started by this harness"
-  ss -ltnp 2>/dev/null | grep -q ":$port .*pid=$pid," || die "port $port is not owned by pid $pid"
+  ss -ltnp 2>/dev/null | grep ":$port .*pid=$pid," >/dev/null || die "port $port is not owned by pid $pid"
   curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null || die "/healthz not OK"
   local code; code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(st mgmtkey)" "http://127.0.0.1:$port/v0/management/config")"
   [ "$code" = 200 ] || die "management key rejected ($code)"

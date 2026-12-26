@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -54,23 +55,24 @@ func TestUnusableIntercept(t *testing.T) {
 
 func TestUnusableModelsFilter(t *testing.T) {
 	req := pluginapi.ResponseInterceptRequest{
-		RequestHeaders:  http.Header{"Authorization": []string{"Bearer sk-legacy-not-a-grant"}},
 		ResponseHeaders: http.Header{"Content-Type": []string{"application/json"}},
 		Body:            []byte(`{"object":"list","data":[{"id":"ocg/muse-spark-1.3-contributor"},{"id":"ocg/glm-5.3"},{"id":"or/muse-spark-1.3-contributor"}]}`),
+		SourceFormat:    "openai",
 	}
-	raw, _ := json.Marshal(req)
-	out, err := handleMethod(pluginabi.MethodResponseInterceptAfter, raw)
-	if err != nil {
-		t.Fatal(err)
+	interceptResponse := func(req pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+		t.Helper()
+		env := callMethod(t, pluginabi.MethodResponseInterceptAfter, req)
+		var resp pluginapi.ResponseInterceptResponse
+		if err := json.Unmarshal(env.Result, &resp); err != nil || !env.OK {
+			t.Fatalf("response interception result: %v %+v", err, env)
+		}
+		return resp
 	}
-	var env envelope
-	if json.Unmarshal(out, &env) != nil || !env.OK {
-		t.Fatalf("%s", out)
+	if resp := interceptResponse(req); !bytes.Equal(resp.Body, req.Body) {
+		t.Fatalf("non-catalog response was modified: %s", resp.Body)
 	}
-	var resp pluginapi.ResponseInterceptResponse
-	if json.Unmarshal(env.Result, &resp) != nil {
-		t.Fatal("result")
-	}
+	req.ModelCatalog = true
+	resp := interceptResponse(req)
 	if strings.Contains(string(resp.Body), "ocg/muse-spark-1.3-contributor") {
 		t.Fatalf("still listed: %s", resp.Body)
 	}

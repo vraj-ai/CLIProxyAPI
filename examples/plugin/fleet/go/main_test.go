@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	pluginabi "github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
 	pluginapi "github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
@@ -34,18 +35,17 @@ func callMethod(t *testing.T, method string, request any) envelope {
 }
 
 func TestRegistrationNeverExposesCPARouterFromLegacyConfig(t *testing.T) {
-	config, err := json.Marshal(lifecycleRequest{ConfigYAML: []byte("router_enabled: true\nrouter_agent: pi\n")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := configure(config); err != nil {
-		t.Fatal(err)
-	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Cleanup(func() { resetState(pluginConfig{}) })
 
-	reg := callMethod(t, pluginabi.MethodPluginRegister, map[string]any{})
+	reg := callMethod(t, pluginabi.MethodPluginRegister, lifecycleRequest{
+		SchemaVersion: int(pluginabi.SchemaVersion),
+		ConfigYAML:    []byte("router_enabled: true\nrouter_agent: pi\n"),
+	})
 	var registration pluginRegistration
-	if err := json.Unmarshal(reg.Result, &registration); err != nil {
+	if err := json.Unmarshal(reg.Result, &registration); err != nil || !reg.OK {
 		t.Fatalf("registration payload: %v", err)
 	}
 	if registration.Capabilities.ModelRegistrar || registration.Capabilities.Executor || registration.Capabilities.AuthProvider {
@@ -61,7 +61,7 @@ func TestRegistrationNeverExposesCPARouterFromLegacyConfig(t *testing.T) {
 	}
 
 	models := callMethod(t, pluginabi.MethodModelRegister, map[string]any{})
-	if models.OK || models.Error.Code != "unknown_method" {
+	if models.OK || models.Error == nil || models.Error.Code != "unknown_method" {
 		t.Fatalf("legacy router config exposed a model registrar: %+v", models)
 	}
 	out, err := handleMethod(pluginabi.MethodExecutorIdentifier, nil)
@@ -69,8 +69,49 @@ func TestRegistrationNeverExposesCPARouterFromLegacyConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var unknown envelope
-	if err := json.Unmarshal(out, &unknown); err != nil || unknown.OK || unknown.Error.Code != "unknown_method" {
+	if err := json.Unmarshal(out, &unknown); err != nil || unknown.OK || unknown.Error == nil || unknown.Error.Code != "unknown_method" {
 		t.Fatalf("executor identifier remains registered: %s", out)
+	}
+}
+
+func TestRegistrationExpandsConfiguredHomePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	t.Cleanup(func() { resetState(pluginConfig{}) })
+
+	policyPath := filepath.Join(home, "logs", "policies.json")
+	disabled := false
+	if err := saveModelPolicies(policyPath, map[string]modelFeaturePolicy{
+		"gpt-x": {Caveman: &disabled},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := callMethod(t, pluginabi.MethodPluginRegister, lifecycleRequest{
+		SchemaVersion: int(pluginabi.SchemaVersion),
+		ConfigYAML: []byte("model_policies_path: ~/logs/policies.json\n" +
+			"pxpipe_events: ~/logs/events.jsonl\nusage_gain: ~/logs/usage-gain.jsonl\n"),
+	})
+	if !reg.OK {
+		t.Fatalf("registration failed: %+v", reg.Error)
+	}
+	if modelFeatureEnabled(state.config, "gpt-x", featureCaveman) {
+		t.Fatal("did not load the existing home policy")
+	}
+	if got := state.config.PxpipeEvents; got != filepath.Join(home, "logs", "events.jsonl") {
+		t.Fatalf("pxpipe_events = %q", got)
+	}
+	if got := state.config.UsageGain; got != filepath.Join(home, "logs", "usage-gain.jsonl") {
+		t.Fatalf("usage_gain = %q", got)
+	}
+	setModelFeatureOK(t, `{"model":"gpt-x","feature":"caveman","value":true}`)
+	policies, err := loadModelPolicies(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value := policies["gpt-x"].Caveman; value == nil || !*value {
+		t.Fatal("did not update the policy at the expanded home path")
 	}
 }
 
@@ -188,6 +229,7 @@ func TestInject(t *testing.T) {
 			},
 		},
 		{name: "malformed json", format: "openai", body: `{"messages":`, wantChanged: false},
+		{name: "trailing json value", format: "openai", body: `{"messages":[]} {}`, wantChanged: false},
 		{name: "null json", format: "openai", body: `null`, wantChanged: false},
 		{name: "empty body", format: "openai", body: ``, wantChanged: false},
 		{name: "unknown format", format: "gemini", body: claudeWithSystem, wantChanged: false},
@@ -283,6 +325,68 @@ func TestInterceptBeforeAfter(t *testing.T) {
 	}
 }
 
+func TestInterceptPreservesLargeIntegersDuringInjection(t *testing.T) {
+	resetState(pluginConfig{Caveman: true})
+	resp := runIntercept(t, pluginabi.MethodRequestInterceptBefore, pluginapi.RequestInterceptRequest{
+		SourceFormat: "openai",
+		Model:        "gpt-x",
+		Body:         []byte(`{"model":"gpt-x","seed":9007199254740993,"messages":[{"role":"user","content":"hi"}]}`),
+	})
+	var doc struct {
+		Seed     json.Number
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(resp.Body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Seed != "9007199254740993" {
+		t.Fatalf("seed changed to %s", doc.Seed)
+	}
+	if len(doc.Messages) != 2 || doc.Messages[0].Role != "system" || doc.Messages[0].Content != cavemanText {
+		t.Fatalf("system instruction was not injected: %s", resp.Body)
+	}
+}
+
+func TestInterceptStyleMarkerUsesInstructionContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, body string
+		skip               bool
+	}{
+		{"chat system text", "openai", `{"messages":[{"role":"system","content":"fleet-style-\u006fwner"}]}`, true},
+		{"chat developer block", "openai", `{"messages":[{"role":"developer","content":[{"type":"text","text":"fleet-style-owner"}]}]}`, true},
+		{"chat user text", "openai", `{"messages":[{"role":"user","content":"What is fleet-style-owner?"}]}`, false},
+		{"chat tool output", "openai", `{"messages":[{"role":"tool","content":"fleet-style-owner"}]}`, false},
+		{"Claude system block", "claude", `{"system":[{"type":"text","text":"fleet-style-owner"}],"messages":[]}`, true},
+		{"Claude user text", "claude", `{"messages":[{"role":"user","content":"What is fleet-style-owner?"}]}`, false},
+		{"Responses instructions", "openai-response", `{"instructions":"fleet-style-owner","input":"hi"}`, true},
+		{"Responses developer text", "openai-response", `{"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"fleet-style-owner"}]}]}`, true},
+		{"Codex user text", "codex", `{"input":"What is fleet-style-owner?"}`, false},
+		{"Responses function output", "openai-response", `{"input":[{"type":"function_call_output","output":"fleet-style-owner"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetState(pluginConfig{Caveman: true, Ponytail: true})
+			body := []byte(tc.body)
+			resp := runIntercept(t, pluginabi.MethodRequestInterceptBefore, pluginapi.RequestInterceptRequest{
+				SourceFormat: tc.source,
+				Model:        "gpt-x",
+				Body:         body,
+			})
+			wantEdits := int64(1)
+			if tc.skip {
+				wantEdits = 0
+				if !bytes.Equal(resp.Body, body) {
+					t.Fatalf("style-owned body changed: %s", resp.Body)
+				}
+			} else if countCopies(resp.Body, cavemanText) != 1 || countCopies(resp.Body, ponytailText) != 1 {
+				t.Fatalf("expected both style instructions: %s", resp.Body)
+			}
+			if got := lastInstructionEdit()["count"]; got != wantEdits {
+				t.Fatalf("instruction edits = %v, want %d", got, wantEdits)
+			}
+		})
+	}
+}
+
 func TestLastInstructionEditRecordsWhichInstructionsWereIncluded(t *testing.T) {
 	resetState(pluginConfig{Caveman: true, Ponytail: false})
 	runIntercept(t, pluginabi.MethodRequestInterceptBefore, pluginapi.RequestInterceptRequest{
@@ -291,8 +395,8 @@ func TestLastInstructionEditRecordsWhichInstructionsWereIncluded(t *testing.T) {
 		Body:         []byte(`{"model":"gpt-x","messages":[{"role":"user","content":"hi"}]}`),
 	})
 	got := lastInstructionEdit()
-	if got["model"] != "gpt-x" || got["caveman"] != true || got["ponytail"] != false {
-		t.Fatalf("last edit = %v, want gpt-x with caveman only", got)
+	if got["count"] != int64(1) || got["model"] != "gpt-x" || got["caveman"] != true || got["ponytail"] != false {
+		t.Fatalf("last edit = %v, want one gpt-x edit with caveman only", got)
 	}
 }
 
@@ -323,18 +427,6 @@ func TestInterceptPrefixExcluded(t *testing.T) {
 	}
 }
 
-func TestSavingsViewSortsModels(t *testing.T) {
-	v := newSavingsView(pxStats{ByModel: map[string]int64{
-		"b": 100, "a": 100, "z": 5,
-	}}, ugStats{}, 0)
-	if len(v.Models) != 3 {
-		t.Fatalf("models = %v", v.Models)
-	}
-	if v.Models[0].Model != "a" || v.Models[1].Model != "b" || v.Models[2].Model != "z" {
-		t.Fatalf("model order = %v, want reduced-desc then name", v.Models)
-	}
-}
-
 func runSavingsJSON(t *testing.T) (map[string]any, error) {
 	t.Helper()
 	raw, err := json.Marshal(pluginapi.ManagementRequest{
@@ -359,6 +451,9 @@ func runSavingsJSON(t *testing.T) (map[string]any, error) {
 	if err := json.Unmarshal(env.Result, &resp); err != nil {
 		t.Fatal(err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("savings returned HTTP %d: %s", resp.StatusCode, resp.Body)
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(resp.Body, &payload); err != nil {
 		t.Fatal(err)
@@ -370,10 +465,11 @@ func TestSavingsMeasurements(t *testing.T) {
 	dir := t.TempDir()
 	pxPath := filepath.Join(dir, "events.jsonl")
 	ugPath := filepath.Join(dir, "usage-gain.jsonl")
-	px := `{"method":"POST","model":"test","compressed":true,"status":200,"orig_chars":100,"outgoing_text_chars":60}
-{"method":"POST","model":"test","compressed":true,"status":401,"orig_chars":100,"outgoing_text_chars":0}
+	px := `{"method":"POST","model":"test","compressed":true,"status":200,"orig_chars":100,"outgoing_text_chars":60,"compressed_chars":60}
+{"method":"POST","model":"test","compressed":true,"status":401,"orig_chars":100,"outgoing_text_chars":0,"compressed_chars":100}
 {"method":"POST","model":"test","compressed":true,"status":200,"orig_chars":100}
-{"method":"POST","model":"test","compressed":true,"status":200,"orig_chars":100,"outgoing_text_chars":150}
+{"method":"POST","model":"other","compressed":true,"status":200,"orig_chars":100,"outgoing_text_chars":150,"compressed_chars":30}
+{"method":"POST","model":"test","compressed":false,"status":200,"compressed_chars":50}
 not-json
 `
 	ug := `{"source":"compression","originalBytes":100,"outputBytes":60}
@@ -393,23 +489,25 @@ not-json
 		t.Fatal(err)
 	}
 	pxs := payload["pxpipe"].(map[string]any)
-	if pxs["requests"] != float64(4) {
+	if pxs["requests"] != float64(5) {
 		t.Fatalf("requests = %v", pxs["requests"])
 	}
-	if pxs["compressed"] != float64(2) {
+	if pxs["compressed"] != float64(3) {
 		t.Fatalf("compressed = %v", pxs["compressed"])
 	}
-	if pxs["chars_before"] != float64(200) {
-		t.Fatalf("chars_before = %v", pxs["chars_before"])
+	if pxs["measured"] != float64(2) || pxs["compressed_chars"] != float64(90) {
+		t.Fatalf("conversion measurements = %v, want 90 characters across two requests", pxs)
 	}
-	if pxs["chars_after"] != float64(210) {
-		t.Fatalf("chars_after = %v", pxs["chars_after"])
+	converted, ok := pxs["compressed_chars_by_model"].(map[string]any)
+	if !ok || len(converted) != 2 || converted["test"] != float64(60) || converted["other"] != float64(30) {
+		t.Fatalf("converted by model = %v", pxs["compressed_chars_by_model"])
 	}
-	if pxs["saved_pct"] != float64(-5) {
-		t.Fatalf("saved_pct = %v", pxs["saved_pct"])
+	if pxs["savings_measured"] != false || pxs["chars_before"] != float64(0) ||
+		pxs["chars_after"] != float64(0) || pxs["saved_pct"] != float64(0) {
+		t.Fatalf("incomparable measurements must not produce a savings percentage: %v", pxs)
 	}
-	if pxs["saved_chars_by_model"].(map[string]any)["test"] != float64(-10) {
-		t.Fatalf("by model test = %v", pxs["saved_chars_by_model"])
+	if saved, ok := pxs["saved_chars_by_model"].(map[string]any); !ok || len(saved) != 0 {
+		t.Fatalf("saved by model = %v, want an empty object", pxs["saved_chars_by_model"])
 	}
 	ugs := payload["subagent_context"].(map[string]any)
 	if ugs["events"] != float64(1) {
@@ -433,8 +531,8 @@ not-json
 	}
 	if edit, ok := payload["last_instruction_edit"].(map[string]any); !ok {
 		t.Fatalf("last_instruction_edit missing: %v", payload)
-	} else if seen, _ := edit["count"].(float64); seen != 2 {
-		_ = seen
+	} else if edit["count"] != float64(0) || payload["injections_this_process"] != float64(0) {
+		t.Fatalf("injection counts = %v and %v, want zero", edit["count"], payload["injections_this_process"])
 	}
 	recent, ok := payload["recent_pxpipe"].([]any)
 	if !ok {
@@ -444,7 +542,7 @@ not-json
 		t.Fatal("recent_pxpipe must carry rows when the log is present")
 	}
 	row, _ := recent[0].(map[string]any)
-	if row["model"] != "test" {
+	if row["model"] != "test" || row["compressed_chars"] != float64(60) {
 		t.Fatalf("recent row = %v", row)
 	}
 
@@ -464,6 +562,54 @@ not-json
 	resetState(pluginConfig{PxpipeEvents: bigPath, UsageGain: ugPath})
 	if _, err := runSavingsJSON(t); err == nil {
 		t.Fatal("oversized scanner line did not error")
+	}
+}
+
+func TestSavingsReadsNewTelemetryAfterReconfiguration(t *testing.T) {
+	dir := t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	write := func(name, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	oldPx := write("events-a.jsonl", `{"method":"POST","model":"one","compressed":true,"status":200,"compressed_chars":10}`)
+	newPx := write("events-b.jsonl", `{"method":"POST","model":"two","compressed":true,"status":200,"compressed_chars":30}`)
+	oldUsage := write("usage-a.jsonl", `{"source":"compression","originalBytes":100,"outputBytes":70}`)
+	newUsage := write("usage-b.jsonl", `{"source":"compression","originalBytes":100,"outputBytes":20}`)
+	t.Cleanup(func() { resetState(pluginConfig{}) })
+	for _, tc := range []struct {
+		method, px, usage string
+		converted, after  float64
+	}{
+		{pluginabi.MethodPluginRegister, oldPx, oldUsage, 10, 70},
+		{pluginabi.MethodPluginReconfigure, newPx, oldUsage, 30, 70},
+		{pluginabi.MethodPluginReconfigure, newPx, newUsage, 30, 20},
+	} {
+		env := callMethod(t, tc.method, lifecycleRequest{
+			SchemaVersion: int(pluginabi.SchemaVersion),
+			ConfigYAML: []byte(fmt.Sprintf("pxpipe_events: %q\nusage_gain: %q\nmodel_policies_path: %q\n",
+				tc.px, tc.usage, filepath.Join(dir, "policies.json"))),
+		})
+		if !env.OK {
+			t.Fatalf("%s failed: %+v", tc.method, env.Error)
+		}
+		payload, err := runSavingsJSON(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := payload["pxpipe"].(map[string]any)["compressed_chars"]; got != tc.converted {
+			t.Fatalf("%s after %s: converted size = %v, want %v", tc.method, tc.px, got, tc.converted)
+		}
+		if got := payload["subagent_context"].(map[string]any)["bytes_after"]; got != tc.after {
+			t.Fatalf("%s after %s: usage size = %v, want %v", tc.method, tc.usage, got, tc.after)
+		}
 	}
 }
 
@@ -573,6 +719,9 @@ func TestPiStyleRequestDuplication(t *testing.T) {
 	// own copy, so the model received the directive twice.
 	unmarked := mkBody(strings.Replace(piSystemExcerpt, " (fleet-style-owner)", "", 1))
 	resp := run(on, unmarked)
+	if countCopies(resp.Body, cavemanText) != 1 || countCopies(resp.Body, ponytailText) != 1 {
+		t.Fatalf("unmarked Pi request lost injection: %s", resp.Body)
+	}
 	t.Logf("pi request, unmarked prompt, injection ON: cavemanText copies=%d ponytailText copies=%d appended bytes=%d",
 		countCopies(resp.Body, cavemanText), countCopies(resp.Body, ponytailText), len(resp.Body)-len(unmarked))
 

@@ -6,12 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	claudemodels "github.com/router-for-me/CLIProxyAPI/v7/internal/client/claude/models"
 )
 
 const (
@@ -213,9 +214,8 @@ func saveGrantStore(store fleetKeyStore) error {
 	return nil
 }
 
-func grantForSecret(secret string) (*fleetKeyGrant, error) {
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
+func grantForHash(principalHash string) (*fleetKeyGrant, error) {
+	if principalHash == "" {
 		return nil, nil
 	}
 	grantsMu.Lock()
@@ -224,76 +224,19 @@ func grantForSecret(secret string) (*fleetKeyGrant, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := hashSecret(secret)
 	for i := range store.Grants {
-		if store.Grants[i].KeyHash == h {
-			g := store.Grants[i]
-			return &g, nil
+		if store.Grants[i].KeyHash == principalHash {
+			return &store.Grants[i], nil
 		}
 	}
 	return nil, nil
 }
 
-func extractBearer(header string) string {
-	if header == "" {
-		return ""
-	}
-	parts := strings.SplitN(header, " ", 2)
-	if len(parts) != 2 {
-		return strings.TrimSpace(header)
-	}
-	if strings.ToLower(parts[0]) != "bearer" {
-		return strings.TrimSpace(header)
-	}
-	return strings.TrimSpace(parts[1])
-}
-
-func extractAPIKey(h http.Header, meta map[string]any) string {
-	candidates := []string{}
-	if h != nil {
-		candidates = append(candidates,
-			extractBearer(h.Get("Authorization")),
-			strings.TrimSpace(h.Get("X-Goog-Api-Key")),
-			strings.TrimSpace(h.Get("X-Api-Key")),
-		)
-	}
-	candidates = append(candidates, metadataStrings(meta, "userApiKey", "api_key", "key", "auth_token")...)
-	if q := metadataMap(meta, "query"); q != nil {
-		candidates = append(candidates, metadataStrings(q, "key", "auth_token")...)
-	}
-	for _, c := range candidates {
-		if c != "" {
-			return c
-		}
-	}
-	return ""
-}
-
-func metadataMap(meta map[string]any, key string) map[string]any {
-	if meta == nil {
-		return nil
-	}
-	m, _ := meta[key].(map[string]any)
-	return m
-}
-
-func metadataStrings(meta map[string]any, keys ...string) []string {
-	if meta == nil {
-		return nil
-	}
-	out := make([]string, 0, len(keys))
-	for _, key := range keys {
-		s, _ := meta[key].(string)
-		out = append(out, strings.TrimSpace(s))
-	}
-	return out
-}
-
-func grantAllowsRequest(secret, model, requested string) bool {
+func grantAllowsRequest(principalHash, model, requested string) bool {
 	if isLegacyFleetModel(model) || isLegacyFleetModel(requested) {
 		return false
 	}
-	g, err := grantForSecret(secret)
+	g, err := grantForHash(principalHash)
 	if err != nil {
 		return false
 	}
@@ -314,39 +257,64 @@ func grantAllowsRequest(secret, model, requested string) bool {
 
 var deniedModelBody = []byte(`{"error":{"message":"model not allowed for this API key","type":"permission_error","code":"model_not_allowed"}}`)
 
-func filterModelList(body []byte, allow func(string) bool) []byte {
+func filterModelList(body []byte, sourceFormat string, allow func(string) bool) []byte {
 	if len(body) == 0 || allow == nil {
 		return body
 	}
-	var doc map[string]any
+	var doc map[string]json.RawMessage
 	if json.Unmarshal(body, &doc) != nil {
 		return body
 	}
-	if obj, _ := doc["object"].(string); obj != "list" {
+	rowsKey, idKey := "data", "id"
+	switch {
+	case sourceFormat == "claude":
+	case sourceFormat == "gemini":
+		rowsKey, idKey = "models", "name"
+	case string(doc["object"]) == `"list"`:
+	case sourceFormat == "openai" && doc["models"] != nil:
+		rowsKey, idKey = "models", "slug"
+	default:
 		return body
 	}
-	data, ok := doc["data"].([]any)
-	if !ok {
+	var rows []json.RawMessage
+	if json.Unmarshal(doc[rowsKey], &rows) != nil {
 		return body
 	}
-	for _, item := range data {
-		row, ok := item.(map[string]any)
-		if !ok {
-			return body
+	kept := make([]json.RawMessage, 0, len(rows))
+	firstID, lastID := "", ""
+	for _, raw := range rows {
+		var row map[string]json.RawMessage
+		if json.Unmarshal(raw, &row) != nil {
+			continue
 		}
-		if _, ok := row["id"].(string); !ok {
-			return body
+		var wireID string
+		if json.Unmarshal(row[idKey], &wireID) != nil || wireID == "" {
+			continue
 		}
+		id := wireID
+		switch sourceFormat {
+		case "claude":
+			id = claudemodels.ResolveClaudeModelIDPrefix(wireID)
+		case "gemini":
+			id = strings.TrimPrefix(wireID, "models/")
+		}
+		if isLegacyFleetModel(id) || !allow(id) {
+			continue
+		}
+		if len(kept) == 0 {
+			firstID = wireID
+		}
+		lastID = wireID
+		kept = append(kept, raw)
 	}
-	kept := make([]any, 0, len(data))
-	for _, item := range data {
-		obj := item.(map[string]any)
-		id, _ := obj["id"].(string)
-		if !isLegacyFleetModel(id) && allow(id) {
-			kept = append(kept, obj)
-		}
+	if len(kept) == len(rows) {
+		return body
 	}
-	doc["data"] = kept
+	doc[rowsKey], _ = json.Marshal(kept)
+	if sourceFormat == "claude" {
+		doc["first_id"], _ = json.Marshal(firstID)
+		doc["last_id"], _ = json.Marshal(lastID)
+	}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return body

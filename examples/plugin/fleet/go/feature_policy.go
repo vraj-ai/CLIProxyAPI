@@ -47,13 +47,7 @@ type featureDefaults struct {
 	RTK      bool `json:"rtk"`
 }
 
-type featureValues struct {
-	Pxpipe   bool `json:"pxpipe"`
-	Caveman  bool `json:"caveman"`
-	Ponytail bool `json:"ponytail"`
-	Headroom bool `json:"headroom"`
-	RTK      bool `json:"rtk"`
-}
+type featureValues featureDefaults
 
 type clientToolState struct {
 	Available  bool   `json:"available"`
@@ -106,17 +100,13 @@ func (p modelFeaturePolicy) value(name string) (*bool, bool) {
 		value = p.Caveman
 	case featurePonytail:
 		value = p.Ponytail
-	case featureHeadroom:
-		value = p.Headroom
-	case featureRTK:
-		value = p.RTK
 	default:
 		return nil, false
 	}
 	return value, value != nil
 }
 
-func (p *modelFeaturePolicy) set(name string, value *bool) bool {
+func (p *modelFeaturePolicy) set(name string, value *bool) {
 	switch name {
 	case featurePxpipe:
 		p.Pxpipe = value
@@ -124,14 +114,7 @@ func (p *modelFeaturePolicy) set(name string, value *bool) bool {
 		p.Caveman = value
 	case featurePonytail:
 		p.Ponytail = value
-	case featureHeadroom:
-		p.Headroom = value
-	case featureRTK:
-		p.RTK = value
-	default:
-		return false
 	}
-	return true
 }
 
 func validFeature(name string) bool {
@@ -155,14 +138,9 @@ func validModelID(model string) bool {
 }
 
 func validatePolicyMap(policies map[string]modelFeaturePolicy) error {
-	for model, policy := range policies {
+	for model := range policies {
 		if !validModelID(model) {
 			return fmt.Errorf("invalid model id")
-		}
-		for _, name := range featureNames {
-			if value, ok := policy.value(name); ok && value == nil {
-				return fmt.Errorf("invalid %s policy", name)
-			}
 		}
 	}
 	return nil
@@ -362,8 +340,7 @@ func setModelFeature(raw []byte) ([]byte, error) {
 	policy.set(feature, value)
 	if policy.Pxpipe != nil || policy.Caveman != nil || policy.Ponytail != nil || policy.Headroom != nil || policy.RTK != nil {
 		policies[model] = policy
-	}
-	if policy.Pxpipe == nil && policy.Caveman == nil && policy.Ponytail == nil && policy.Headroom == nil && policy.RTK == nil {
+	} else {
 		delete(policies, model)
 	}
 	if model == starModelID {
@@ -387,12 +364,4 @@ func setModelFeature(raw []byte) ([]byte, error) {
 	cfg := state.config
 	state.mu.Unlock()
 	return jsonResp(map[string]any{"model": model, "feature": feature, "value": value, "effective": featureValuesFor(cfg, model)}, http.StatusOK)
-}
-
-func featurePolicyPath(cfg pluginConfig) string {
-	if cfg.ModelPoliciesPath != "" {
-		return cfg.ModelPoliciesPath
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".cli-proxy-api", "fleet-policies.json")
 }

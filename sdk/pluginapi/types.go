@@ -1072,6 +1072,9 @@ type RequestInterceptRequest struct {
 	Body []byte
 	// Metadata is a best-effort cloned context snapshot. Treat it as read-only and JSON-like.
 	Metadata map[string]any
+	// AuthenticatedPrincipalHash is the hex SHA-256 of the downstream principal authenticated by the host.
+	// It is empty for requests without an authenticated downstream principal.
+	AuthenticatedPrincipalHash string `json:",omitempty"`
 }
 
 // RequestInterceptResponse returns request modifications.
@@ -1136,6 +1139,11 @@ type ResponseInterceptRequest struct {
 	Body            []byte
 	StatusCode      int
 	Metadata        map[string]any
+	// AuthenticatedPrincipalHash is the hex SHA-256 of the downstream principal authenticated by the host.
+	// It is empty for requests without an authenticated downstream principal.
+	AuthenticatedPrincipalHash string `json:",omitempty"`
+	// ModelCatalog reports whether the host is returning a model listing.
+	ModelCatalog bool `json:",omitempty"`
 }
 
 // ResponseInterceptResponse returns non-streaming response modifications.

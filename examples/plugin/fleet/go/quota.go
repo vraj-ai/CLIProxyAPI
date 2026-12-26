@@ -1,7 +1,5 @@
-// quota.go: openusage adapter and subscription pacing. Quota truth comes from
-// `openusage --force` (schema openusage.limits.v1); anything unknown, stale,
-// exhausted, or balance-gated never authorizes a route — the candidate is
-// skipped with an explicit reason instead.
+// quota.go: adapts openusage --force (schema openusage.limits.v1)
+// for the dashboard's subscription pacing display.
 package main
 
 import (
@@ -21,14 +19,12 @@ type quotaResource struct {
 	Limit         float64
 	ResetsAt      time.Time
 	WindowSeconds int64
-	Unit          string
 }
 
 // providerQuota is one normalized openusage provider entry.
 type providerQuota struct {
 	Plan      string
 	Stale     bool
-	FetchedAt time.Time
 	ExpiresAt time.Time
 	Resources map[string]quotaResource
 }
@@ -81,18 +77,13 @@ func parseOpenusage(out []byte) (map[string]providerQuota, error) {
 	snap := make(map[string]providerQuota, len(doc.Providers))
 	for name, p := range doc.Providers {
 		pq := providerQuota{Plan: p.Plan, Stale: p.Stale, Resources: map[string]quotaResource{}}
-		if t, err := time.Parse(time.RFC3339, p.FetchedAt); err == nil {
-			pq.FetchedAt = t
-		}
-		if p.ExpiresAt == "" {
-			pq.Stale = true
-		} else if t, err := time.Parse(time.RFC3339, p.ExpiresAt); err != nil {
+		if t, err := time.Parse(time.RFC3339, p.ExpiresAt); err != nil {
 			pq.Stale = true
 		} else {
 			pq.ExpiresAt = t
 		}
 		for rname, r := range p.Resources {
-			qr := quotaResource{Kind: r.Kind, Unit: r.Unit, WindowSeconds: r.WindowSeconds}
+			qr := quotaResource{Kind: r.Kind, WindowSeconds: r.WindowSeconds}
 			if r.Remaining != nil {
 				qr.Remaining = *r.Remaining
 			}
@@ -122,9 +113,5 @@ func (q *cliQuota) fetch(ctx context.Context) (map[string]providerQuota, error) 
 	if err != nil {
 		return nil, fmt.Errorf("openusage failed: %w", err)
 	}
-	snap, err := parseOpenusage(out)
-	if err != nil {
-		return nil, err
-	}
-	return snap, nil
+	return parseOpenusage(out)
 }

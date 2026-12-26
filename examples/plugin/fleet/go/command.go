@@ -33,9 +33,8 @@ func execRunner(ctx context.Context, argv ...string) ([]byte, error) {
 		return nil, fmt.Errorf("empty command")
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), err
 }

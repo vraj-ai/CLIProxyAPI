@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -466,21 +468,42 @@ func interceptStreamChunk(ctx context.Context, host PluginInterceptorHost, req p
 	return host.InterceptStreamChunk(ctx, req)
 }
 
+func authenticatedPrincipalHash(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	principal := c.GetString("userApiKey")
+	if principal == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(principal))
+	return hex.EncodeToString(sum[:])
+}
+
+func authenticatedPrincipalHashFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ginCtx, _ := ctx.Value("gin").(*gin.Context)
+	return authenticatedPrincipalHash(ginCtx)
+}
+
 func (h *BaseAPIHandler) applyRequestInterceptorsBeforeAuth(ctx context.Context, handlerType, requestedModel, requestID string, req coreexecutor.Request, opts coreexecutor.Options, skipPluginID string) (coreexecutor.Request, coreexecutor.Options, *interfaces.ErrorMessage) {
 	host := h.interceptorHost()
 	if !requestInterceptorsEnabled(host) {
 		return req, opts, nil
 	}
 	resp := interceptRequestBeforeAuth(ctx, host, pluginapi.RequestInterceptRequest{
-		RequestID:      requestID,
-		TraceID:        logging.GetRequestID(ctx),
-		SourceFormat:   handlerType,
-		Model:          req.Model,
-		RequestedModel: requestedModel,
-		Stream:         opts.Stream,
-		Headers:        cloneHeader(opts.Headers),
-		Body:           req.Payload,
-		Metadata:       opts.Metadata,
+		RequestID:                  requestID,
+		TraceID:                    logging.GetRequestID(ctx),
+		SourceFormat:               handlerType,
+		Model:                      req.Model,
+		RequestedModel:             requestedModel,
+		Stream:                     opts.Stream,
+		Headers:                    cloneHeader(opts.Headers),
+		Body:                       req.Payload,
+		Metadata:                   opts.Metadata,
+		AuthenticatedPrincipalHash: authenticatedPrincipalHashFromContext(ctx),
 	}, skipPluginID)
 	opts.Headers = finalInterceptorHeaders(opts.Headers, resp.Headers)
 	if len(resp.Body) > 0 {
@@ -553,16 +576,17 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, 
 		return coreexecutor.RequestAfterAuthInterceptResponse{}
 	}
 	resp := interceptRequestAfterAuth(ctx, host, pluginapi.RequestInterceptRequest{
-		RequestID:      requestID,
-		TraceID:        logging.GetRequestID(ctx),
-		SourceFormat:   req.SourceFormat.String(),
-		ToFormat:       req.ToFormat.String(),
-		Model:          req.Model,
-		RequestedModel: req.RequestedModel,
-		Stream:         req.Stream,
-		Headers:        cloneHeader(req.Headers),
-		Body:           req.Body,
-		Metadata:       req.Metadata,
+		RequestID:                  requestID,
+		TraceID:                    logging.GetRequestID(ctx),
+		SourceFormat:               req.SourceFormat.String(),
+		ToFormat:                   req.ToFormat.String(),
+		Model:                      req.Model,
+		RequestedModel:             req.RequestedModel,
+		Stream:                     req.Stream,
+		Headers:                    cloneHeader(req.Headers),
+		Body:                       req.Body,
+		Metadata:                   req.Metadata,
+		AuthenticatedPrincipalHash: authenticatedPrincipalHashFromContext(ctx),
 	}, skipPluginID)
 	return coreexecutor.RequestAfterAuthInterceptResponse{
 		Headers:         resp.Headers,
@@ -581,18 +605,19 @@ func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestI
 		return body, responseHeaders
 	}
 	resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
-		RequestID:       requestID,
-		SourceFormat:    handlerType,
-		Model:           normalizedModel,
-		RequestedModel:  requestedModel,
-		Stream:          false,
-		RequestHeaders:  cloneHeader(opts.Headers),
-		ResponseHeaders: cloneHeader(rawResponseHeaders),
-		OriginalRequest: cloneBytes(originalRequest),
-		RequestBody:     cloneBytes(requestBody),
-		Body:            cloneBytes(body),
-		StatusCode:      statusCode,
-		Metadata:        opts.Metadata,
+		RequestID:                  requestID,
+		SourceFormat:               handlerType,
+		Model:                      normalizedModel,
+		RequestedModel:             requestedModel,
+		Stream:                     false,
+		RequestHeaders:             cloneHeader(opts.Headers),
+		ResponseHeaders:            cloneHeader(rawResponseHeaders),
+		OriginalRequest:            cloneBytes(originalRequest),
+		RequestBody:                cloneBytes(requestBody),
+		Body:                       cloneBytes(body),
+		StatusCode:                 statusCode,
+		Metadata:                   opts.Metadata,
+		AuthenticatedPrincipalHash: authenticatedPrincipalHashFromContext(ctx),
 	}, skipPluginID)
 	responseHeaders = downstreamHeadersAfterInterceptors(rawResponseHeaders, finalInterceptorHeaders(rawResponseHeaders, resp.Headers), passthrough)
 	if len(resp.Body) > 0 {
@@ -636,18 +661,19 @@ func (h *BaseAPIHandler) WriteModelListResponse(c *gin.Context, sourceFormat str
 		}
 		lifecycle := h.newRequestLifecycleTracker(ctx, sourceFormat, "", "", false, nil, "")
 		resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
-			RequestID:       lifecycle.requestID(),
-			SourceFormat:    sourceFormat,
-			Model:           "",
-			RequestedModel:  "",
-			Stream:          false,
-			RequestHeaders:  reqHeaders,
-			ResponseHeaders: cloneHeader(rawResponseHeaders),
-			OriginalRequest: nil,
-			RequestBody:     nil,
-			Body:            cloneBytes(body),
-			StatusCode:      http.StatusOK,
-			Metadata:        nil,
+			RequestID:                  lifecycle.requestID(),
+			SourceFormat:               sourceFormat,
+			Model:                      "",
+			RequestedModel:             "",
+			Stream:                     false,
+			RequestHeaders:             reqHeaders,
+			ResponseHeaders:            cloneHeader(rawResponseHeaders),
+			OriginalRequest:            nil,
+			RequestBody:                nil,
+			Body:                       cloneBytes(body),
+			StatusCode:                 http.StatusOK,
+			AuthenticatedPrincipalHash: authenticatedPrincipalHash(c),
+			ModelCatalog:               true,
 		}, "")
 		if len(resp.Body) > 0 {
 			body = cloneBytes(resp.Body)
