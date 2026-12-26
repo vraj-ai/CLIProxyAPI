@@ -89,15 +89,34 @@ func TestRegistrationDetectsLiteralTildePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := configure(raw); err == nil || !strings.Contains(err.Error(), "literal") {
-		t.Fatalf("expected migration guidance for literal tilde, got %v", err)
+	useGrantTestStore(t)
+	principal := hashSecret("fixture")
+	if err := saveGrantStore(fleetKeyStore{Grants: []fleetKeyGrant{{ID: "k_fixture", KeyHash: principal, Mode: grantModeList, Models: []string{"gpt-x"}}}}); err != nil {
+		t.Fatal(err)
 	}
+	check := func(want int) {
+		t.Helper()
+		if _, err := handleMethod(pluginabi.MethodPluginRegister, raw); err != nil {
+			t.Fatal(err)
+		}
+		req := pluginapi.RequestInterceptRequest{Model: "other", AuthenticatedPrincipalHash: principal}
+		resp := runIntercept(t, pluginabi.MethodRequestInterceptBefore, req)
+		if !resp.Terminate || resp.StatusCode != want {
+			t.Fatalf("interception status %d, want %d", resp.StatusCode, want)
+		}
+	}
+	check(http.StatusForbidden)
+	if state.policyPath != path || modelFeatureEnabled(state.config, "gpt-x", featureCaveman) {
+		t.Fatal("lost existing literal-path override")
+	}
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(http.StatusServiceUnavailable)
 	if err := saveModelPolicies(filepath.Join(home, "logs", "policies.json"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := configure(raw); err != nil {
-		t.Fatal(err)
-	}
+	check(http.StatusForbidden)
 	if len(state.policies) != 0 {
 		t.Fatal("working-directory policy overrode home policy")
 	}
@@ -317,6 +336,7 @@ func resetState(cfg pluginConfig) {
 	state.config = cfg
 	state.policies = nil
 	state.policyPath = ""
+	state.policyUnavailable = false
 	state.injections = 0
 	state.lastEditModel = ""
 	state.lastEditCaveman, state.lastEditPonytail = false, false

@@ -109,6 +109,7 @@ var state = struct {
 	config                            pluginConfig
 	policies                          map[string]modelFeaturePolicy
 	policyPath                        string
+	policyUnavailable                 bool
 	injections                        int64
 	quota                             quotaSource
 	pace                              paceTracker
@@ -169,19 +170,16 @@ func configure(raw []byte) error {
 	policyPath := cfg.ModelPoliciesPath
 	if configuredPolicyPath != policyPath {
 		if _, err := os.Stat(policyPath); os.IsNotExist(err) {
-			// Never import policy from the working directory without operator review.
-			if _, err := os.Lstat(configuredPolicyPath); err == nil {
-				return fmt.Errorf("review and move the literal policy file %q to %q before upgrading", configuredPolicyPath, policyPath)
-			} else if !os.IsNotExist(err) {
-				return fmt.Errorf("check literal policy path: %w", err)
+			// Keep using existing overrides until the operator moves them.
+			if _, err := os.Lstat(configuredPolicyPath); !os.IsNotExist(err) {
+				policyPath = configuredPolicyPath
 			}
 		}
 	}
 	policies, err := loadModelPolicies(policyPath)
-	if err != nil {
-		return fmt.Errorf("load fleet model policies: %w", err)
-	}
+	// A registration error would leave the host serving without grant checks.
 	state.mu.Lock()
+	state.policyUnavailable = err != nil
 	state.config = cfg
 	state.policies = policies
 	state.policyPath = policyPath
@@ -500,10 +498,16 @@ func interceptAfter(raw []byte) ([]byte, error) {
 }
 
 func requestDenial(req fleetRequestInterceptRequest) ([]byte, bool, error) {
+	state.mu.Lock()
+	unavailable := state.policyUnavailable
+	state.mu.Unlock()
 	statusCode, responseBody := http.StatusForbidden, deniedModelBody
 	if req.AuthenticatedPrincipalHash == nil {
 		statusCode = http.StatusServiceUnavailable
 		responseBody = []byte(`{"error":{"message":"Install the matching CLIProxyAPI host and Fleet plugin together.","type":"server_error","code":"fleet_host_upgrade_required"}}`)
+	} else if unavailable {
+		statusCode = http.StatusServiceUnavailable
+		responseBody = []byte(`{"error":{"message":"Check the Fleet model policy file and reload configuration.","type":"server_error","code":"fleet_policy_unavailable"}}`)
 	} else {
 		if raw, hit, err := terminateUnusable(req.RequestInterceptRequest); hit || err != nil {
 			return raw, hit, err

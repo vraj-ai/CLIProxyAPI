@@ -3,13 +3,12 @@ package pluginhost
 import (
 	"context"
 	"encoding/json"
-	"encoding/pem"
+
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+
 	"sync/atomic"
 	"testing"
 
@@ -60,17 +59,18 @@ func TestFleetManagementCallbackUsesOnlyTrustedLoopback(t *testing.T) {
 			defer local.Close()
 			cfg := &config.Config{Host: "localhost", Port: local.Listener.Addr().(*net.TCPAddr).Port}
 			cfg.ProxyURL = outside.URL
+			var leaf []byte
 			if protocol == "https" {
 				local.StartTLS()
-				cfg.TLS.Enable = true
-				cfg.TLS.Cert = filepath.Join(t.TempDir(), "certificate.pem")
-				if err := os.WriteFile(cfg.TLS.Cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: local.Certificate().Raw}), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				leaf = local.Certificate().Raw
 			} else {
 				local.Start()
 			}
 			host := New()
+			host.SetFleetListener(local.Listener.Addr(), leaf)
+			// Reloading these values does not replace the running listener.
+			cfg.Port = outside.Listener.Addr().(*net.TCPAddr).Port
+			cfg.TLS.Enable = protocol != "https"
 			host.ApplyConfig(context.Background(), cfg)
 			caller := withHostCallbackPluginID(context.Background(), "fleet")
 			call := func(ctx context.Context, method, path string, body []byte) ([]byte, error) {
@@ -115,12 +115,10 @@ func TestFleetManagementCallbackUsesOnlyTrustedLoopback(t *testing.T) {
 			if _, err := call(context.Background(), http.MethodGet, "/v0/management/api-keys", nil); err == nil {
 				t.Error("callback accepted an unaffiliated plugin")
 			}
-			if cfg.TLS.Enable {
+			if leaf != nil {
 				wrongCert := append([]byte(nil), local.Certificate().Raw...)
 				wrongCert[len(wrongCert)-1] ^= 1
-				if err := os.WriteFile(cfg.TLS.Cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: wrongCert}), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				host.SetFleetListener(local.Listener.Addr(), wrongCert)
 				if _, err := call(caller, http.MethodGet, "/v0/management/api-keys", nil); err == nil {
 					t.Error("callback accepted a mismatched listener certificate")
 				}
@@ -136,9 +134,9 @@ func TestFleetManagementCallbackUsesOnlyTrustedLoopback(t *testing.T) {
 }
 
 func TestFleetManagementEndpointRejectsNonLoopbackBind(t *testing.T) {
-	for _, bind := range []string{"192.0.2.1", "other.invalid"} {
-		if _, err := fleetManagementEndpoint(&config.Config{Host: bind, Port: 8317}, "/v0/management/api-keys"); err == nil {
-			t.Errorf("callback accepted bind %q", bind)
-		}
+	host := New()
+	host.SetFleetListener(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 8317}, nil)
+	if host.fleetListener.endpoint.Host != "" {
+		t.Fatal("callback accepted non-loopback listener")
 	}
 }

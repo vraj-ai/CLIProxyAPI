@@ -4,19 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/pem"
+
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
-	"strconv"
-	"strings"
-	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
@@ -39,19 +34,15 @@ func (h *Host) callFleetManagement(ctx context.Context, raw []byte) ([]byte, err
 		return nil, err
 	}
 	defer operation.finish()
-	ctx = operation.ctx
-	if req.Method == http.MethodGet {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
+	h.mu.Lock()
+	listener := h.fleetListener
+	h.mu.Unlock()
+	if listener.endpoint.Host == "" {
+		return nil, fmt.Errorf("Fleet management listener has no trusted loopback address")
 	}
-
-	cfg := h.currentRuntimeConfig()
-	endpoint, err := fleetManagementEndpoint(cfg, req.URL)
-	if err != nil {
-		return nil, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, req.Method, endpoint.String(), bytes.NewReader(req.Body))
+	endpoint := listener.endpoint
+	endpoint.Path = req.URL
+	httpReq, err := http.NewRequestWithContext(operation.ctx, req.Method, endpoint.String(), bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, err
 	}
@@ -66,10 +57,16 @@ func (h *Host) callFleetManagement(ctx context.Context, raw []byte) ([]byte, err
 
 	// A dedicated transport avoids proxy settings, caller dialers and upstream request logging.
 	transport := &http.Transport{DisableKeepAlives: true}
-	if cfg.TLS.Enable {
-		transport.TLSClientConfig, err = fleetManagementTLS(cfg.TLS.Cert)
-		if err != nil {
-			return nil, err
+	if listener.leaf != nil {
+		// Pin the actual listener certificate, which may have no loopback IP SAN.
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true,
+			VerifyConnection: func(state tls.ConnectionState) error {
+				if len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, listener.leaf) {
+					return fmt.Errorf("Fleet management listener certificate does not match")
+				}
+				return nil
+			},
 		}
 	}
 	client := &http.Client{
@@ -90,54 +87,33 @@ func (h *Host) callFleetManagement(ctx context.Context, raw []byte) ([]byte, err
 	return marshalRPCResult(pluginapi.HTTPResponse{StatusCode: resp.StatusCode, Body: body})
 }
 
-func fleetManagementEndpoint(cfg *config.Config, path string) (url.URL, error) {
-	if cfg == nil || cfg.Port < 1 || cfg.Port > 65535 {
-		return url.URL{}, fmt.Errorf("Fleet management listener is unavailable")
-	}
-	bind := strings.TrimPrefix(strings.TrimSuffix(cfg.Host, "]"), "[")
-	addr := netip.AddrFrom4([4]byte{127, 0, 0, 1})
-	if bind != "" && !strings.EqualFold(bind, "localhost") {
-		ip, err := netip.ParseAddr(bind)
-		if err != nil || (!ip.Unmap().IsLoopback() && !ip.IsUnspecified()) {
-			return url.URL{}, fmt.Errorf("Fleet management listener has no trusted loopback address")
-		}
-		switch {
-		case ip.Unmap().IsLoopback():
-			addr = ip.Unmap()
-		case ip.Is6():
-			addr = netip.IPv6Loopback()
-		}
-	}
-	scheme := "http"
-	if cfg.TLS.Enable {
-		scheme = "https"
-	}
-	return url.URL{Scheme: scheme, Host: net.JoinHostPort(addr.String(), strconv.Itoa(cfg.Port)), Path: path}, nil
+type fleetListener struct {
+	endpoint url.URL
+	leaf     []byte
 }
 
-func fleetManagementTLS(path string) (*tls.Config, error) {
-	certPEM, err := os.ReadFile(strings.TrimSpace(path))
-	if err != nil {
-		return nil, fmt.Errorf("read Fleet management listener certificate: %w", err)
-	}
-	for len(certPEM) > 0 {
-		var block *pem.Block
-		block, certPEM = pem.Decode(certPEM)
-		if block == nil {
-			break
+// SetFleetListener binds management calls to the running server. A config
+// reload may change the next bind address or certificate without rebinding.
+func (h *Host) SetFleetListener(addr net.Addr, leaf []byte) {
+	var listener fleetListener
+	if tcp, ok := addr.(*net.TCPAddr); ok && tcp.Port > 0 && tcp.Port <= 65535 {
+		ip := tcp.AddrPort().Addr().Unmap()
+		if ip.IsUnspecified() {
+			if ip.Is6() {
+				ip = netip.IPv6Loopback()
+			} else {
+				ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+			}
 		}
-		if block.Type == "CERTIFICATE" {
-			// The configured leaf identifies this listener even without a loopback IP SAN.
-			return &tls.Config{
-				InsecureSkipVerify: true,
-				VerifyConnection: func(state tls.ConnectionState) error {
-					if len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, block.Bytes) {
-						return fmt.Errorf("Fleet management listener certificate does not match configuration")
-					}
-					return nil
-				},
-			}, nil
+		if ip.IsLoopback() {
+			listener.endpoint = url.URL{Scheme: "http", Host: netip.AddrPortFrom(ip, uint16(tcp.Port)).String()}
+			if leaf != nil {
+				listener.endpoint.Scheme = "https"
+				listener.leaf = bytes.Clone(leaf)
+			}
 		}
 	}
-	return nil, fmt.Errorf("Fleet management listener certificate is missing")
+	h.mu.Lock()
+	h.fleetListener = listener
+	h.mu.Unlock()
 }

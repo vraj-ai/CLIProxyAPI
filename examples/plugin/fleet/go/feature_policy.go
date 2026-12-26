@@ -331,6 +331,10 @@ func setModelFeature(raw []byte) ([]byte, error) {
 		value = &parsed
 	}
 	state.mu.Lock()
+	if state.policyUnavailable {
+		state.mu.Unlock()
+		return jsonResp(map[string]string{"error": "fleet_policy_unavailable"}, http.StatusServiceUnavailable)
+	}
 	path := state.policyPath
 	policies := make(map[string]modelFeaturePolicy, len(state.policies))
 	for key, policy := range state.policies {

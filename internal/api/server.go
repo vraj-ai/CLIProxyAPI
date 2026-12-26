@@ -296,6 +296,7 @@ func (s *Server) Start() error {
 	}
 
 	cfg := s.getConfig()
+	var listenerCert []byte
 	useTLS := cfg != nil && cfg.TLS.Enable
 	if useTLS {
 		certPath := strings.TrimSpace(cfg.TLS.Cert)
@@ -318,6 +319,7 @@ func (s *Server) Start() error {
 			Certificates: []tls.Certificate{certPair},
 			NextProtos:   []string{"h2", "http/1.1"},
 		}
+		listenerCert = certPair.Certificate[0]
 		s.server.TLSConfig = tlsConfig
 		if errHTTP2 := http2.ConfigureServer(s.server, &http2.Server{}); errHTTP2 != nil {
 			log.Warnf("failed to configure HTTP/2: %v", errHTTP2)
@@ -328,6 +330,10 @@ func (s *Server) Start() error {
 		log.Debugf("Starting API server on %s", addr)
 	}
 
+	if s.pluginHost != nil {
+		s.pluginHost.SetFleetListener(listener.Addr(), listenerCert)
+		defer s.pluginHost.SetFleetListener(nil, nil)
+	}
 	httpListener := newMuxListener(listener.Addr(), 1024)
 	s.listenerMu.Lock()
 	s.muxBaseListener = listener
