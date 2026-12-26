@@ -153,6 +153,7 @@ func configure(raw []byte) error {
 	if cfg.ModelPoliciesPath == "" {
 		cfg.ModelPoliciesPath = filepath.Join(home, ".cli-proxy-api", "fleet-policies.json")
 	}
+	configuredPolicyPath := cfg.ModelPoliciesPath
 	for _, path := range []*string{&cfg.PxpipeEvents, &cfg.UsageGain, &cfg.ModelPoliciesPath} {
 		slashPath := filepath.ToSlash(*path)
 		if slashPath == "~" || strings.HasPrefix(slashPath, "~/") {
@@ -166,6 +167,16 @@ func configure(raw []byte) error {
 		cfg.PxpipeURL = "http://127.0.0.1:47822"
 	}
 	policyPath := cfg.ModelPoliciesPath
+	if configuredPolicyPath != policyPath {
+		if _, err := os.Stat(policyPath); os.IsNotExist(err) {
+			// Never import policy from the working directory without operator review.
+			if _, err := os.Lstat(configuredPolicyPath); err == nil {
+				return fmt.Errorf("review and move the literal policy file %q to %q before upgrading", configuredPolicyPath, policyPath)
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("check literal policy path: %w", err)
+			}
+		}
+	}
 	policies, err := loadModelPolicies(policyPath)
 	if err != nil {
 		return fmt.Errorf("load fleet model policies: %w", err)

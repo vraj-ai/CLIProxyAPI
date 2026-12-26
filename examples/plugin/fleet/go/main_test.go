@@ -74,6 +74,35 @@ func TestRegistrationNeverExposesCPARouterFromLegacyConfig(t *testing.T) {
 	}
 }
 
+func TestRegistrationDetectsLiteralTildePolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	t.Cleanup(func() { resetState(pluginConfig{}) })
+	path := "~/logs/policies.json"
+	disabled := false
+	if err := saveModelPolicies(path, map[string]modelFeaturePolicy{"gpt-x": {Caveman: &disabled}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(lifecycleRequest{SchemaVersion: int(pluginabi.SchemaVersion), ConfigYAML: []byte("model_policies_path: " + path)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := configure(raw); err == nil || !strings.Contains(err.Error(), "literal") {
+		t.Fatalf("expected migration guidance for literal tilde, got %v", err)
+	}
+	if err := saveModelPolicies(filepath.Join(home, "logs", "policies.json"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := configure(raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.policies) != 0 {
+		t.Fatal("working-directory policy overrode home policy")
+	}
+}
+
 func TestRegistrationExpandsConfiguredHomePaths(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

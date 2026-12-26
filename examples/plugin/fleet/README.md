@@ -58,6 +58,12 @@ plugins:
       # usage_gain: ~/.pi/agent/usage-gain.jsonl
 ```
 
+On upgrade, check the host's working directory for a literal `~/` directory
+if you configured `model_policies_path` with a leading tilde. Review the old
+file and move it to the corresponding home path before upgrading. An existing
+home file takes precedence. If only the literal file exists, registration
+stops so saved overrides cannot silently disappear.
+
 ## Build (macOS)
 
 Build the CLIProxyAPI host and Fleet plugin from the same Fleet fork checkout.
