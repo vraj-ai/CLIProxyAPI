@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -20,7 +21,7 @@ import (
 	pluginapi "github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
-func callHost(method string, payload []byte) ([]byte, error) {
+var callHost = func(method string, payload []byte) ([]byte, error) {
 	if C.fleet_host_ref() == nil {
 		return nil, fmt.Errorf("host api unavailable")
 	}
@@ -46,20 +47,51 @@ func callHost(method string, payload []byte) ([]byte, error) {
 // hostHTTPRequest is the host.http.do wire shape — the host decodes lowercase
 // keys, not the pluginapi.HTTPRequest Go field names.
 type hostHTTPRequest struct {
-	Method  string      `json:"method"`
-	URL     string      `json:"url"`
-	Headers http.Header `json:"headers,omitempty"`
-	Body    []byte      `json:"body,omitempty"`
+	HostCallbackID string      `json:"host_callback_id,omitempty"`
+	Method         string      `json:"method"`
+	URL            string      `json:"url"`
+	Headers        http.Header `json:"headers,omitempty"`
+	Body           []byte      `json:"body,omitempty"`
 }
 
+const (
+	// Private request metadata, never forwarded as an HTTP header.
+	callbackMetadata       = ":fleet-callback-id"
+	proxyManagementBaseURL = "http://127.0.0.1:8317"
+	proxyAPIKeysURL        = proxyManagementBaseURL + "/v0/management/api-keys"
+	proxyServedModelsURL   = proxyManagementBaseURL + "/v0/management/served-models"
+)
+
 var hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+	var callbackID string
+	method := pluginabi.MethodHostHTTPDo
+	switch req.URL {
+	case proxyAPIKeysURL, proxyServedModelsURL:
+		// The host constructs the listener URL and uses its dedicated loopback transport.
+		method = "host.http.do_fleet_management"
+		if req.Method == http.MethodGet {
+			callbackID = req.Headers.Get(callbackMetadata)
+		}
+		req.URL = strings.TrimPrefix(req.URL, proxyManagementBaseURL)
+		req.Headers = http.Header{
+			"Authorization":    req.Headers.Values("Authorization"),
+			"X-Management-Key": req.Headers.Values("X-Management-Key"),
+		}
+	default:
+		for name := range req.Headers {
+			if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "X-Management-Key") {
+				return nil, fmt.Errorf("credentials require the Fleet management callback")
+			}
+		}
+	}
 	raw, err := json.Marshal(hostHTTPRequest{
-		Method: req.Method, URL: req.URL, Headers: req.Headers, Body: req.Body,
+		HostCallbackID: callbackID,
+		Method:         req.Method, URL: req.URL, Headers: req.Headers, Body: req.Body,
 	})
 	if err != nil {
 		return nil, err
 	}
-	out, err := callHost(pluginabi.MethodHostHTTPDo, raw)
+	out, err := callHost(method, raw)
 	if err != nil {
 		return nil, err
 	}

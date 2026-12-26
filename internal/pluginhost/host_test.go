@@ -516,13 +516,15 @@ func TestInterceptorHelpersReturnErrorsWhenCallbackMissing(t *testing.T) {
 }
 
 func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
+	const principalHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	client := &capturePluginClient{}
 	adapter := &rpcPluginAdapter{
 		host:   New(),
 		client: client,
 	}
 
-	if _, errReq := adapter.InterceptRequestBeforeAuth(context.Background(), pluginapi.RequestInterceptRequest{Body: []byte("request")}); errReq != nil {
+	request := pluginapi.RequestInterceptRequest{Body: []byte("request"), AuthenticatedPrincipalHash: principalHash}
+	if _, errReq := adapter.InterceptRequestBeforeAuth(context.Background(), request); errReq != nil {
 		t.Fatalf("InterceptRequestBeforeAuth() error = %v", errReq)
 	}
 	var req rpcRequestInterceptRequest
@@ -532,8 +534,11 @@ func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
 	if req.HostCallbackID == "" {
 		t.Fatal("request interceptor before-auth host_callback_id is empty")
 	}
+	if req.AuthenticatedPrincipalHash != principalHash {
+		t.Fatal("before-auth wire payload lost the authenticated principal")
+	}
 
-	if _, errReq := adapter.InterceptRequestAfterAuth(context.Background(), pluginapi.RequestInterceptRequest{Body: []byte("request")}); errReq != nil {
+	if _, errReq := adapter.InterceptRequestAfterAuth(context.Background(), request); errReq != nil {
 		t.Fatalf("InterceptRequestAfterAuth() error = %v", errReq)
 	}
 	var reqAfter rpcRequestInterceptRequest
@@ -543,8 +548,13 @@ func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
 	if reqAfter.HostCallbackID == "" {
 		t.Fatal("request interceptor after-auth host_callback_id is empty")
 	}
+	if reqAfter.AuthenticatedPrincipalHash != principalHash {
+		t.Fatal("after-auth wire payload lost the authenticated principal")
+	}
 
-	if _, errResp := adapter.InterceptResponse(context.Background(), pluginapi.ResponseInterceptRequest{Body: []byte("response")}); errResp != nil {
+	if _, errResp := adapter.InterceptResponse(context.Background(), pluginapi.ResponseInterceptRequest{
+		Body: []byte("response"), ModelCatalog: true, AuthenticatedPrincipalHash: principalHash,
+	}); errResp != nil {
 		t.Fatalf("InterceptResponse() error = %v", errResp)
 	}
 	var resp rpcResponseInterceptRequest
@@ -553,6 +563,9 @@ func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
 	}
 	if resp.HostCallbackID == "" {
 		t.Fatal("response interceptor host_callback_id is empty")
+	}
+	if !resp.ModelCatalog || resp.AuthenticatedPrincipalHash != principalHash {
+		t.Fatal("response wire payload lost the model catalog marker or authenticated principal")
 	}
 
 	if _, errChunk := adapter.InterceptStreamChunk(context.Background(), pluginapi.StreamChunkInterceptRequest{Body: []byte("chunk")}); errChunk != nil {
@@ -564,6 +577,30 @@ func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
 	}
 	if chunk.HostCallbackID == "" {
 		t.Fatal("stream chunk interceptor host_callback_id is empty")
+	}
+}
+
+func TestRPCInterceptorsEncodeAnonymousPrincipal(t *testing.T) {
+	client := &capturePluginClient{}
+	adapter := &rpcPluginAdapter{host: New(), client: client}
+	ctx := context.Background()
+	if _, err := adapter.InterceptRequestBeforeAuth(ctx, pluginapi.RequestInterceptRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.InterceptResponse(ctx, pluginapi.ResponseInterceptRequest{ModelCatalog: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter, pluginabi.MethodResponseInterceptAfter} {
+		var wire struct{ AuthenticatedPrincipalHash *string }
+		if err := json.Unmarshal(client.requests[method], &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire.AuthenticatedPrincipalHash == nil || *wire.AuthenticatedPrincipalHash != "" {
+			t.Fatalf("%s must send an explicit empty principal for anonymous requests", method)
+		}
 	}
 }
 

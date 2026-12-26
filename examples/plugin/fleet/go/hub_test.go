@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,23 +16,13 @@ import (
 
 func TestHubQuotaOmitsUnknownElapsed(t *testing.T) {
 	freezeNow(t)
-	state.mu.Lock()
-	oldQuota, oldCache := state.quota, state.quotaCache
-	state.quota = fakeQuota{snap: map[string]providerQuota{
+	useQuotaSource(t, fakeQuota{snap: map[string]providerQuota{
 		"test": {Resources: map[string]quotaResource{
 			"unknown": {Kind: "consumption", Remaining: 75, Limit: 100},
 			"known":   {Kind: "consumption", Remaining: 75, Limit: 100, WindowSeconds: 100, ResetsAt: testNow.Add(50 * time.Second)},
 			"start":   {Kind: "consumption", Remaining: 100, Limit: 100, WindowSeconds: 100, ResetsAt: testNow.Add(100 * time.Second)},
 		}},
-	}}
-	state.quotaCache.at = time.Time{}
-	state.quotaCache.fetching = false
-	state.mu.Unlock()
-	t.Cleanup(func() {
-		state.mu.Lock()
-		state.quota, state.quotaCache = oldQuota, oldCache
-		state.mu.Unlock()
-	})
+	}})
 
 	providers := buildQuota()
 	if len(providers) != 1 || len(providers[0].Resources) != 3 {
@@ -44,18 +35,23 @@ func TestHubQuotaOmitsUnknownElapsed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var doc map[string]any
+		if err := json.Unmarshal(encoded, &doc); err != nil {
+			t.Fatal(err)
+		}
+		elapsed, present := doc["elapsed_frac"]
 		switch resource.Name {
 		case "unknown":
-			if strings.Contains(string(encoded), `"elapsed_frac"`) {
-				t.Fatal("missing elapsed marker must be absent from quota JSON")
+			if present {
+				t.Fatalf("unknown elapsed fraction was serialized as %v", elapsed)
 			}
 		case "known":
-			if !strings.Contains(string(encoded), `"elapsed_frac":0.5`) {
-				t.Fatal("known elapsed marker must retain its computed value")
+			if elapsed != float64(0.5) {
+				t.Fatalf("known elapsed fraction = %v, want 0.5", elapsed)
 			}
 		case "start":
-			if !strings.Contains(string(encoded), `"elapsed_frac":0`) {
-				t.Fatal("known zero elapsed must be present, not treated as missing")
+			if elapsed != float64(0) {
+				t.Fatalf("start elapsed fraction = %v, want 0", elapsed)
 			}
 		}
 	}
@@ -64,16 +60,41 @@ func TestHubQuotaOmitsUnknownElapsed(t *testing.T) {
 	}
 }
 
+func TestHubQuotaMarksCachedReadingStaleAtExpiry(t *testing.T) {
+	now := testNow
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return now }
+	t.Cleanup(func() { nowFunc = oldNow })
+	snap, err := parseOpenusage([]byte(`{"schema":"openusage.limits.v1","providers":{"fixture":{"expiresAt":"2026-09-12T12:00:02Z","stale":false}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	useQuotaSource(t, fakeQuota{snap: snap})
+
+	before := buildQuota()
+	if len(before) != 1 || before[0].Name != "fixture" || before[0].Stale {
+		t.Fatalf("before expiry = %+v, want one current reading", before)
+	}
+	state.mu.Lock()
+	state.quota = fakeQuota{err: errors.New("unexpected quota refresh")}
+	state.mu.Unlock()
+	now = now.Add(2 * time.Second)
+	after := buildQuota()
+	if len(after) != 1 || after[0].Name != "fixture" || !after[0].Stale {
+		t.Fatalf("at expiry = %+v, want the cached reading marked stale", after)
+	}
+}
+
 func TestManagementDispatchRejectsSuffixMatch(t *testing.T) {
 	out, err := managementDispatch(&pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   "/v0/resource/plugins/fleet/not/hub",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("dispatch: %v", err)
 	}
 	var env envelope
-	if json.Unmarshal(out, &env) != nil || env.OK {
+	if json.Unmarshal(out, &env) != nil || env.OK || env.Error == nil || env.Error.Code != "not_found" {
 		t.Fatalf("expected not_found, got %s", out)
 	}
 }
@@ -90,7 +111,7 @@ func TestLegacyFleetResourceRedirectsToNativeRoute(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
-			out, err := managementDispatch(&pluginapi.ManagementRequest{Method: http.MethodGet, Path: tt.path}, nil)
+			out, err := managementDispatch(&pluginapi.ManagementRequest{Method: http.MethodGet, Path: tt.path})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +123,11 @@ func TestLegacyFleetResourceRedirectsToNativeRoute(t *testing.T) {
 			if err := json.Unmarshal(env.Result, &resp); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(resp.Body), tt.want) || strings.Contains(string(resp.Body), "<iframe") {
+			body := string(resp.Body)
+			if resp.StatusCode != http.StatusOK ||
+				!strings.Contains(body, `<meta http-equiv="refresh" content="0;url=`+tt.want+`">`) ||
+				!strings.Contains(body, `location.replace(`) ||
+				strings.Contains(body, "<iframe") {
 				t.Fatalf("legacy page did not redirect directly to native route: %s", resp.Body)
 			}
 		})
@@ -110,31 +135,38 @@ func TestLegacyFleetResourceRedirectsToNativeRoute(t *testing.T) {
 }
 
 func TestManagementDispatchStateOmitsRouter(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PXPIPE_MODELS", "")
+	dir := filepath.Join(home, ".cli-proxy-api")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"config.yaml":        "api-keys: [fixture-restricted]\nopenai-compatibility:\n  - name: fixture-compat\n  - name: fleet-router\n",
+		"fixture-oauth.json": `{"type":"fixture-oauth"}`,
+		"fleet-router.json":  `{"type":"fleet-router"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	oldHostHTTP := hostHTTP
-	hostHTTP = func(pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+	hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+		if req.Method == http.MethodGet && req.URL == "http://127.0.0.1:8317/v0/management/served-models" &&
+			req.Headers.Get("Authorization") == "Bearer fixture-management" {
+			return &pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"object":"list","data":[{"id":"fixture-a"},{"id":"fixture-b"},{"id":"CPA Router"}]}`)}, nil
+		}
 		return &pluginapi.HTTPResponse{StatusCode: http.StatusServiceUnavailable}, nil
 	}
 	t.Cleanup(func() { hostHTTP = oldHostHTTP })
-	state.mu.Lock()
-	oldQuota, oldCache := state.quota, state.quotaCache
-	state.quota = fakeQuota{snap: map[string]providerQuota{}}
-	state.quotaCache = struct {
-		at       time.Time
-		snap     map[string]providerQuota
-		err      error
-		fetching bool
-	}{}
-	state.mu.Unlock()
-	t.Cleanup(func() {
-		state.mu.Lock()
-		state.quota, state.quotaCache = oldQuota, oldCache
-		state.mu.Unlock()
-	})
+	useQuotaSource(t, fakeQuota{snap: map[string]providerQuota{}})
 
 	out, err := managementDispatch(&pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/fleet/state",
-	}, nil)
+		Method:  http.MethodGet,
+		Path:    "/v0/management/fleet/state",
+		Headers: http.Header{"Authorization": {"Bearer fixture-management"}},
+	})
 	if err != nil {
 		t.Fatalf("dispatch: %v", err)
 	}
@@ -158,10 +190,16 @@ func TestManagementDispatchStateOmitsRouter(t *testing.T) {
 	if _, exists := flags["router"]; exists {
 		t.Fatalf("Fleet state exposes a router flag: %s", resp.Body)
 	}
+	var providerNames []string
 	for _, provider := range st.Providers {
-		if isLegacyFleetProvider("", provider.Name) {
-			t.Fatalf("Fleet state exposes a synthetic provider: %+v", provider)
-		}
+		providerNames = append(providerNames, provider.Name)
+	}
+	slices.Sort(providerNames)
+	if !slices.Equal(providerNames, []string{"fixture-compat", "fixture-oauth"}) {
+		t.Fatalf("Fleet state providers = %v", providerNames)
+	}
+	if !slices.Equal(st.Models, []string{"fixture-a", "fixture-b"}) {
+		t.Fatalf("Fleet model inventory = %v, want both served models", st.Models)
 	}
 }
 
@@ -217,7 +255,7 @@ func TestBuildHubStateReportsObservedPxpipeCompression(t *testing.T) {
 				state.mu.Unlock()
 			})
 
-			got := buildHubState().Pxpipe
+			got := buildHubState(nil).Pxpipe
 			raw, err := json.Marshal(got)
 			if err != nil {
 				t.Fatal(err)
@@ -247,7 +285,7 @@ func TestManagementDispatchUnknown(t *testing.T) {
 	out, err := managementDispatch(&pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   "/v0/management/fleet/nope",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("dispatch: %v", err)
 	}
@@ -263,14 +301,22 @@ func TestManagementDispatchUnknown(t *testing.T) {
 func TestPxpipeScopeToggle(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
-	var pushed []bool
+	t.Setenv("PXPIPE_MODELS", "")
+	type push struct {
+		Model string `json:"model"`
+		On    bool   `json:"on"`
+	}
+	var pushed []push
 	orig := hostHTTP
 	hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
-		var body struct {
-			On bool `json:"on"`
+		var body push
+		if req.Method != http.MethodPost || req.URL != pxpipeProxyURL+"/fragments/models" {
+			t.Fatalf("unexpected push %s %s", req.Method, req.URL)
 		}
-		_ = json.Unmarshal(req.Body, &body)
-		pushed = append(pushed, body.On)
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		pushed = append(pushed, body)
 		return &pluginapi.HTTPResponse{StatusCode: 200}, nil
 	}
 	defer func() { hostHTTP = orig }()
@@ -296,7 +342,7 @@ func TestPxpipeScopeToggle(t *testing.T) {
 	if !hasGrok {
 		t.Fatalf("scope = %v, want grok-4.6 present", scope)
 	}
-	if len(pushed) != 1 || !pushed[0] {
+	if len(pushed) != 1 || pushed[0].Model != "grok-4.6" || !pushed[0].On {
 		t.Fatalf("live push = %v", pushed)
 	}
 }
@@ -327,6 +373,15 @@ func TestPxpipeScopeToggleReportsLivePushFailure(t *testing.T) {
 }
 
 func TestPxpipeTransformSkips(t *testing.T) {
+	state.mu.Lock()
+	oldPolicies := state.policies
+	state.policies = nil
+	state.mu.Unlock()
+	t.Cleanup(func() {
+		state.mu.Lock()
+		state.policies = oldPolicies
+		state.mu.Unlock()
+	})
 	cfg := pluginConfig{PxpipeEnabled: true, PxpipeURL: "http://shim.test"}
 	calls := 0
 	orig := hostHTTP
@@ -405,7 +460,7 @@ func TestHubStateEmitsEmptyArraysNotNull(t *testing.T) {
 
 	decode := func() map[string]any {
 		t.Helper()
-		raw, err := json.Marshal(buildHubState())
+		raw, err := json.Marshal(buildHubState(nil))
 		if err != nil {
 			t.Fatal(err)
 		}

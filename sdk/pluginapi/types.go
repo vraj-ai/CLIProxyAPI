@@ -1062,6 +1062,9 @@ type RequestInterceptRequest struct {
 	ToFormat string
 	// Model is the current execution model. After credential selection this is the selected upstream model.
 	Model string
+	// AuthPrefixedModel is the public route when Model differs only by removal of the selected credential's prefix.
+	// It is empty before credential selection and when execution selects a different model.
+	AuthPrefixedModel string
 	// RequestedModel is the client-requested model before alias/model-pool rewriting.
 	RequestedModel string
 	// Stream reports whether the request expects streaming output.
@@ -1072,6 +1075,9 @@ type RequestInterceptRequest struct {
 	Body []byte
 	// Metadata is a best-effort cloned context snapshot. Treat it as read-only and JSON-like.
 	Metadata map[string]any
+	// AuthenticatedPrincipalHash is the hex SHA-256 of the downstream principal authenticated by the host.
+	// The host sends an empty string for anonymous requests. An absent field identifies an older host.
+	AuthenticatedPrincipalHash string
 }
 
 // RequestInterceptResponse returns request modifications.
@@ -1136,6 +1142,11 @@ type ResponseInterceptRequest struct {
 	Body            []byte
 	StatusCode      int
 	Metadata        map[string]any
+	// AuthenticatedPrincipalHash is the hex SHA-256 of the downstream principal authenticated by the host.
+	// The host sends an empty string for anonymous requests. An absent field identifies an older host.
+	AuthenticatedPrincipalHash string
+	// ModelCatalog reports whether the host is returning a model listing.
+	ModelCatalog bool `json:",omitempty"`
 }
 
 // ResponseInterceptResponse returns non-streaming response modifications.

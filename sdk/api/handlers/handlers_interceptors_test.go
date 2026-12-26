@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/gin-gonic/gin"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
@@ -345,6 +346,64 @@ func TestHandlerRequestInterceptorTerminatesAfterAuth(t *testing.T) {
 	capturedReq, _ := executor.captured()
 	if capturedReq.Model != "" {
 		t.Fatalf("executor received terminated request: %#v", capturedReq)
+	}
+}
+
+func TestGeminiAfterAuthInterceptorIdentifiesCredentialPrefixRemoval(t *testing.T) {
+	const prefix = "team-a"
+	const upstreamModel = "gemini-2.5-pro"
+	const publicModel = prefix + "/" + upstreamModel
+	const alias = "alternate"
+	const publicAlias = prefix + "/" + alias
+	const fixtureKey = "test-gemini-api-key"
+
+	ctx := t.Context()
+	executor := &interceptorCaptureExecutor{provider: "gemini"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	manager.SetConfig(&sdkconfig.Config{GeminiKey: []sdkconfig.GeminiKey{{
+		APIKey: fixtureKey,
+		Prefix: prefix,
+		Models: []internalconfig.GeminiModel{{Name: upstreamModel, Alias: alias}},
+	}}})
+	auth := &coreauth.Auth{
+		ID:         t.Name(),
+		Provider:   "gemini",
+		Prefix:     prefix,
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"api_key": fixtureKey},
+	}
+	if _, err := manager.Register(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	modelRegistry := registry.GetGlobalRegistry()
+	modelRegistry.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: publicModel}, {ID: publicAlias}})
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+	var afterAuth pluginapi.RequestInterceptRequest
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	handler.SetPluginHost(&handlerInterceptorTestHost{
+		interceptRequestAfterAuth: func(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+			afterAuth = req
+			return pluginapi.RequestInterceptResponse{}
+		},
+	})
+	for _, tc := range []struct{ model, authPrefixed string }{
+		{publicModel, publicModel},
+		{publicAlias, ""},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body, _, errMsg := handler.ExecuteWithAuthManager(ctx, "gemini", tc.model, []byte(`{"contents":[{"parts":[{"text":"hello"}]}]}`), "")
+			if errMsg != nil || string(body) != "ok" {
+				t.Fatalf("Gemini execution = %q, error = %+v", body, errMsg)
+			}
+			if afterAuth.Model != upstreamModel || afterAuth.RequestedModel != tc.model || afterAuth.AuthPrefixedModel != tc.authPrefixed {
+				t.Fatalf("interceptor models = (%q, %q, %q), want (%q, %q, %q)",
+					afterAuth.Model, afterAuth.RequestedModel, afterAuth.AuthPrefixedModel, upstreamModel, tc.model, tc.authPrefixed)
+			}
+			if req, _ := executor.captured(); req.Model != upstreamModel {
+				t.Fatalf("executor model = %q, want %q", req.Model, upstreamModel)
+			}
+		})
 	}
 }
 

@@ -58,14 +58,7 @@ func TestSetModelFeaturePersistsAndResets(t *testing.T) {
 	state.policyPath = path
 	state.mu.Unlock()
 
-	out, err := setModelFeature([]byte(`{"model":"or/grok-4.6","feature":"ponytail","value":false}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var env envelope
-	if err := json.Unmarshal(out, &env); err != nil || !env.OK {
-		t.Fatalf("set envelope: %v %s", err, out)
-	}
+	setModelFeatureOK(t, `{"model":"or/grok-4.6","feature":"ponytail","value":false}`)
 	var saved featurePolicyFile
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -75,9 +68,7 @@ func TestSetModelFeaturePersistsAndResets(t *testing.T) {
 		t.Fatalf("saved policy = %+v", saved)
 	}
 
-	if _, err := setModelFeature([]byte(`{"model":"or/grok-4.6","feature":"ponytail","value":null}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"or/grok-4.6","feature":"ponytail","value":null}`)
 	policies, err := loadModelPolicies(path)
 	if err != nil {
 		t.Fatal(err)
@@ -94,8 +85,36 @@ func TestSetModelFeaturePersistsAndResets(t *testing.T) {
 	}
 }
 
+func setModelFeatureOK(t *testing.T, request string) {
+	t.Helper()
+	out, err := setModelFeature([]byte(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	if err := json.Unmarshal(out, &env); err != nil || !env.OK {
+		t.Fatalf("feature update envelope: %v %s", err, out)
+	}
+	var resp pluginapi.ManagementResponse
+	if err := json.Unmarshal(env.Result, &resp); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("feature update response: %v %s", err, env.Result)
+	}
+}
+
+func assertSavedPxpipePolicy(t *testing.T, path, model string) {
+	t.Helper()
+	policies, err := loadModelPolicies(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value := policies[model].Pxpipe; value == nil || !*value {
+		t.Fatalf("enabled pxpipe policy for %q was not saved: %+v", model, policies[model])
+	}
+}
+
 func TestSetModelFeatureDoesNotRewriteSharedPxpipeScope(t *testing.T) {
 	resetState(pluginConfig{PxpipeEnabled: true})
+	t.Cleanup(func() { resetState(pluginConfig{}) })
 	path := filepath.Join(t.TempDir(), "fleet-policies.json")
 	state.mu.Lock()
 	state.policyPath = path
@@ -108,9 +127,8 @@ func TestSetModelFeatureDoesNotRewriteSharedPxpipeScope(t *testing.T) {
 	}
 	defer func() { hostHTTP = orig }()
 
-	if _, err := setModelFeature([]byte(`{"model":"xai/grok-4.6","feature":"pxpipe","value":true}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"xai/grok-4.6","feature":"pxpipe","value":true}`)
+	assertSavedPxpipePolicy(t, path, "xai/grok-4.6")
 	if calls != 0 {
 		t.Fatalf("exact model policy rewrote shared pxpipe scope: %d calls", calls)
 	}
@@ -148,9 +166,7 @@ func TestAllModelPolicyStarAndExactPrecedence(t *testing.T) {
 	state.policyPath = path
 	state.mu.Unlock()
 
-	if _, err := setModelFeature([]byte(`{"model":"*","feature":"ponytail","value":false}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"*","feature":"ponytail","value":false}`)
 	if modelFeatureEnabled(state.config, "or/grok-4.6", featurePonytail) {
 		t.Fatal("star policy must apply to a model with no exact override")
 	}
@@ -158,9 +174,7 @@ func TestAllModelPolicyStarAndExactPrecedence(t *testing.T) {
 		t.Fatal("unrelated feature must keep its default")
 	}
 
-	if _, err := setModelFeature([]byte(`{"model":"or/grok-4.6","feature":"ponytail","value":true}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"or/grok-4.6","feature":"ponytail","value":true}`)
 	if !modelFeatureEnabled(state.config, "or/grok-4.6", featurePonytail) {
 		t.Fatal("exact override must win over star")
 	}
@@ -168,9 +182,7 @@ func TestAllModelPolicyStarAndExactPrecedence(t *testing.T) {
 		t.Fatal("models without an exact override still follow star")
 	}
 
-	if _, err := setModelFeature([]byte(`{"model":"*","feature":"ponytail","value":true}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"*","feature":"ponytail","value":true}`)
 	state.mu.Lock()
 	policy := state.policies["or/grok-4.6"]
 	state.mu.Unlock()
@@ -184,6 +196,7 @@ func TestAllModelPolicyStarAndExactPrecedence(t *testing.T) {
 
 func TestAllModelPolicyDoesNotCallPxpipeScope(t *testing.T) {
 	resetState(pluginConfig{PxpipeEnabled: true})
+	t.Cleanup(func() { resetState(pluginConfig{}) })
 	path := filepath.Join(t.TempDir(), "fleet-policies.json")
 	state.mu.Lock()
 	state.policyPath = path
@@ -196,9 +209,8 @@ func TestAllModelPolicyDoesNotCallPxpipeScope(t *testing.T) {
 	}
 	defer func() { hostHTTP = orig }()
 
-	if _, err := setModelFeature([]byte(`{"model":"*","feature":"pxpipe","value":true}`)); err != nil {
-		t.Fatal(err)
-	}
+	setModelFeatureOK(t, `{"model":"*","feature":"pxpipe","value":true}`)
+	assertSavedPxpipePolicy(t, path, "*")
 	if calls != 0 {
 		t.Fatalf("All write called the pxpipe scope API: %d calls", calls)
 	}

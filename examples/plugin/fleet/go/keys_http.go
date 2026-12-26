@@ -9,10 +9,15 @@ import (
 	pluginapi "github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
-var listProxyKeys = func(h http.Header) ([]string, error) {
+var (
+	listProxyKeys = readProxyKeys
+	putProxyKeys  = writeProxyKeys
+)
+
+func readProxyKeys(h http.Header) ([]string, error) {
 	resp, err := hostHTTP(pluginapi.HTTPRequest{
 		Method:  http.MethodGet,
-		URL:     "http://127.0.0.1:8317/v0/management/api-keys",
+		URL:     proxyAPIKeysURL,
 		Headers: h,
 	})
 	if err != nil || resp == nil {
@@ -22,23 +27,24 @@ var listProxyKeys = func(h http.Header) ([]string, error) {
 		return nil, fmt.Errorf("proxy api-keys status %d", resp.StatusCode)
 	}
 	var wrap struct {
-		Keys []string `json:"api-keys"`
+		Keys json.RawMessage `json:"api-keys"`
 	}
-	if json.Unmarshal(resp.Body, &wrap) != nil {
+	var keys []string
+	if json.Unmarshal(resp.Body, &wrap) != nil || json.Unmarshal(wrap.Keys, &keys) != nil {
 		return nil, fmt.Errorf("proxy api-keys decode")
 	}
-	return wrap.Keys, nil
+	return keys, nil
 }
 
-var putProxyKeys = func(h http.Header, keys []string) error {
+func writeProxyKeys(h http.Header, keys []string) error {
 	body, err := json.Marshal(keys)
 	if err != nil {
 		return err
 	}
 	resp, err := hostHTTP(pluginapi.HTTPRequest{
 		Method:  http.MethodPut,
-		URL:     "http://127.0.0.1:8317/v0/management/api-keys",
-		Headers: withJSON(h),
+		URL:     proxyAPIKeysURL,
+		Headers: h,
 		Body:    body,
 	})
 	if err != nil || resp == nil {
@@ -50,15 +56,6 @@ var putProxyKeys = func(h http.Header, keys []string) error {
 	return nil
 }
 
-func withJSON(h http.Header) http.Header {
-	out := h.Clone()
-	if out == nil {
-		out = http.Header{}
-	}
-	out.Set("Content-Type", "application/json")
-	return out
-}
-
 func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	grantsMu.Lock()
 	store, err := loadGrantStore()
@@ -68,16 +65,17 @@ func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	}
 	proxyKeys, err := listProxyKeys(req.Headers)
 	if err != nil {
-		return jsonResp(map[string]string{"error": err.Error()}, http.StatusBadGateway)
+		return jsonResp(map[string]any{
+			"keys":                  publicGrants(store, nil),
+			"legacy":                []legacyKeyView{},
+			"live_status_available": false,
+		}, http.StatusOK)
 	}
-	live := hashSet(proxyKeys)
-	out := make([]publicGrant, 0, len(store.Grants))
 	granted := map[string]struct{}{}
 	for _, g := range store.Grants {
-		out = append(out, publicFromGrant(g, live))
 		granted[g.KeyHash] = struct{}{}
 	}
-	var legacy []legacyKeyView
+	legacy := []legacyKeyView{}
 	for i, k := range proxyKeys {
 		h := hashSecret(strings.TrimSpace(k))
 		if _, ok := granted[h]; ok {
@@ -85,10 +83,11 @@ func keysListHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 		}
 		legacy = append(legacy, legacyKeyView{Index: i, Prefix: displayPrefix(k)})
 	}
-	if legacy == nil {
-		legacy = []legacyKeyView{}
-	}
-	return jsonResp(map[string]any{"keys": out, "legacy": legacy}, http.StatusOK)
+	return jsonResp(map[string]any{
+		"keys":                  publicGrants(store, hashSet(proxyKeys)),
+		"legacy":                legacy,
+		"live_status_available": true,
+	}, http.StatusOK)
 }
 
 func keysCreateHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
@@ -197,7 +196,10 @@ func keysPatchHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	if err := saveGrantStore(store); err != nil {
 		return jsonResp(map[string]string{"error": "grant_store_write"}, http.StatusInternalServerError)
 	}
-	proxyKeys, _ := listProxyKeys(req.Headers)
+	proxyKeys, err := listProxyKeys(req.Headers)
+	if err != nil {
+		return jsonResp(map[string]any{"error": "live_status_unavailable", "saved": true}, http.StatusBadGateway)
+	}
 	return jsonResp(map[string]any{"key": publicFromGrant(g, hashSet(proxyKeys))}, http.StatusOK)
 }
 
@@ -252,22 +254,24 @@ func keysDeleteHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 
 func keysAdoptHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	var body struct {
-		Index  int      `json:"index"`
+		Index  *int     `json:"index"`
 		Name   string   `json:"name"`
 		Mode   string   `json:"mode"`
 		Models []string `json:"models"`
 	}
-	if json.Unmarshal(req.Body, &body) != nil {
+	if json.Unmarshal(req.Body, &body) != nil || body.Index == nil {
 		return jsonResp(map[string]string{"error": "invalid_body"}, http.StatusBadRequest)
 	}
+	grantsMu.Lock()
+	defer grantsMu.Unlock()
 	proxyKeys, err := listProxyKeys(req.Headers)
 	if err != nil {
 		return jsonResp(map[string]string{"error": err.Error()}, http.StatusBadGateway)
 	}
-	if body.Index < 0 || body.Index >= len(proxyKeys) {
+	if *body.Index < 0 || *body.Index >= len(proxyKeys) {
 		return jsonResp(map[string]string{"error": "index_out_of_range"}, http.StatusBadRequest)
 	}
-	secret := strings.TrimSpace(proxyKeys[body.Index])
+	secret := strings.TrimSpace(proxyKeys[*body.Index])
 	if secret == "" {
 		return jsonResp(map[string]string{"error": "empty_key"}, http.StatusBadRequest)
 	}
@@ -291,8 +295,6 @@ func keysAdoptHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 	if err != nil {
 		return jsonResp(map[string]string{"error": err.Error()}, http.StatusBadRequest)
 	}
-	grantsMu.Lock()
-	defer grantsMu.Unlock()
 	store, err := loadGrantStore()
 	if err != nil {
 		return jsonResp(map[string]string{"error": "grant_store_unreadable"}, http.StatusInternalServerError)
@@ -307,12 +309,6 @@ func keysAdoptHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
 		return jsonResp(map[string]string{"error": "grant_store_write"}, http.StatusInternalServerError)
 	}
 	return jsonResp(map[string]any{"key": publicFromGrant(g, hashSet(proxyKeys))}, http.StatusOK)
-}
-
-func deleteGrant(id string) error {
-	grantsMu.Lock()
-	defer grantsMu.Unlock()
-	return deleteGrantLocked(id)
 }
 
 func deleteGrantLocked(id string) error {
@@ -330,16 +326,52 @@ func deleteGrantLocked(id string) error {
 	return saveGrantStore(store)
 }
 
-func publicGrantsForHub() []publicGrant {
+func publicGrantsForHub(headers http.Header) []publicGrant {
 	grantsMu.Lock()
 	store, err := loadGrantStore()
 	grantsMu.Unlock()
-	if err != nil {
+	if err != nil || len(store.Grants) == 0 {
 		return []publicGrant{}
 	}
+	proxyKeys, err := listProxyKeys(headers)
+	if err != nil {
+		return publicGrants(store, nil)
+	}
+	return publicGrants(store, hashSet(proxyKeys))
+}
+
+func publicGrants(store fleetKeyStore, live map[string]struct{}) []publicGrant {
 	out := make([]publicGrant, 0, len(store.Grants))
 	for _, g := range store.Grants {
-		out = append(out, publicFromGrant(g, nil))
+		grant := publicFromGrant(g, live)
+		grant.liveUnknown = live == nil
+		out = append(out, grant)
+	}
+	return out
+}
+
+func servedModels(headers http.Header) []string {
+	resp, err := hostHTTP(pluginapi.HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     proxyServedModelsURL,
+		Headers: headers,
+	})
+	if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
+		return []string{}
+	}
+	var doc struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(resp.Body, &doc) != nil {
+		return []string{}
+	}
+	out := make([]string, 0, len(doc.Data))
+	for _, m := range doc.Data {
+		if m.ID != "" && !isLegacyFleetModel(m.ID) && allowServedModel(m.ID, nil) {
+			out = append(out, m.ID)
+		}
 	}
 	return out
 }

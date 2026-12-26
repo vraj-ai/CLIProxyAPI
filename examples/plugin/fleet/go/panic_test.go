@@ -12,19 +12,14 @@ import (
 )
 
 func TestHandleMethodNilQuotaUsesDefaultSource(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	bin := t.TempDir()
-	stub := "#!/bin/sh\n[ \"$1\" = --force ] || exit 1\nprintf '%s\\n' '{\"schema\":\"openusage.limits.v1\",\"providers\":{}}'\n"
+	stub := "#!/bin/sh\n[ \"$1\" = --force ] || exit 1\nprintf '%s\\n' '{\"schema\":\"openusage.limits.v1\",\"providers\":{\"cli-fixture\":{\"plan\":\"test-plan\"}}}'\n"
 	if err := os.WriteFile(filepath.Join(bin, "openusage"), []byte(stub), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	resetState(pluginConfig{})
-	t.Cleanup(func() { resetState(pluginConfig{}) })
-	state.mu.Lock()
-	state.quota = nil
-	state.quotaCache.at = testNow.AddDate(-1, 0, 0)
-	state.quotaCache.fetching = false
-	state.mu.Unlock()
+	useQuotaSource(t, nil)
 
 	env := callMethod(t, "management.handle", pluginapi.ManagementRequest{Method: http.MethodGet, Path: "/v0/management/fleet/state"})
 	if !env.OK {
@@ -32,7 +27,7 @@ func TestHandleMethodNilQuotaUsesDefaultSource(t *testing.T) {
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.quotaCache.fetching || state.quotaCache.err != nil || state.quotaCache.snap == nil {
+	if state.quotaCache.fetching || state.quotaCache.err != nil || state.quotaCache.snap["cli-fixture"].Plan != "test-plan" {
 		t.Fatalf("default quota source was not fetched successfully: %+v", state.quotaCache)
 	}
 }
@@ -44,13 +39,8 @@ func (panicQuota) fetch(context.Context) (map[string]providerQuota, error) {
 }
 
 func TestHandleMethodPanicReturnsErrorAndDoesNotWedgeQuota(t *testing.T) {
-	resetState(pluginConfig{})
-	state.mu.Lock()
-	state.quota = panicQuota{}
-	state.quotaCache.at = testNow.AddDate(-1, 0, 0)
-	state.quotaCache.fetching = false
-	state.mu.Unlock()
-	t.Cleanup(func() { resetState(pluginConfig{}) })
+	t.Setenv("HOME", t.TempDir())
+	useQuotaSource(t, panicQuota{})
 
 	raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodGet, Path: "/v0/management/fleet/state"})
 	if _, err := handleMethod("management.handle", raw); err == nil {
@@ -59,12 +49,12 @@ func TestHandleMethodPanicReturnsErrorAndDoesNotWedgeQuota(t *testing.T) {
 
 	state.mu.Lock()
 	fetching := state.quotaCache.fetching
-	state.quota = fakeQuota{snap: healthyQuota()}
+	state.quota = fakeQuota{snap: map[string]providerQuota{"recovered": {Plan: "test-plan"}}}
 	state.mu.Unlock()
 	if fetching {
 		t.Fatal("quota cache left in fetching state after panic")
 	}
-	if snap, err := quotaCached(); err != nil || len(snap) == 0 {
+	if snap, err := quotaCached(); err != nil || snap["recovered"].Plan != "test-plan" {
 		t.Fatalf("quota did not recover after panic: %v %v", snap, err)
 	}
 }

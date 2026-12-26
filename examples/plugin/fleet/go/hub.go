@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ import (
 const (
 	pxpipeProxyURL      = "http://127.0.0.1:47821"
 	pxpipeConfigPath    = ".config/pxpipe/config.json"
+	pxpipeRemovalsFile  = "fleet-pending-removals.json"
 	legacyFleetProvider = "fleet-router"
 	legacyFleetModel    = "cpa router"
 )
@@ -70,38 +72,6 @@ type hubQuotaProvider struct {
 	Resources []hubQuotaResource `json:"resources"`
 }
 
-// servedModels calls the proxy's own /v1/models through the host bridge —
-// the authoritative "what's served right now" list, already reflecting
-// disabled auths and compat entries.
-func servedModels(cfg hubConfig) []string {
-	if len(cfg.APIKeys) == 0 {
-		return []string{}
-	}
-	resp, err := hostHTTPTimeout(pluginapi.HTTPRequest{
-		Method:  http.MethodGet,
-		URL:     "http://127.0.0.1:8317/v1/models",
-		Headers: http.Header{"authorization": []string{"Bearer " + cfg.APIKeys[0]}},
-	}, 3*time.Second)
-	if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
-		return []string{}
-	}
-	var doc struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(resp.Body, &doc) != nil {
-		return []string{}
-	}
-	out := make([]string, 0, len(doc.Data))
-	for _, m := range doc.Data {
-		if m.ID != "" && !isLegacyFleetModel(m.ID) {
-			out = append(out, m.ID)
-		}
-	}
-	return out
-}
-
 type hubPxpipe struct {
 	ProxyURL    string   `json:"proxy_url"`
 	Reachable   bool     `json:"reachable"`
@@ -132,11 +102,8 @@ type hubState struct {
 	Keys        []publicGrant      `json:"keys"`
 }
 
-// hubConfig mirrors the config.yaml fields the hub reads. apiKeys is consumed
-// server-side only to call the proxy's own /v1/models — it is never copied
-// into hubState or any response body.
+// hubConfig mirrors the provider fields the hub reads from config.yaml.
 type hubConfig struct {
-	APIKeys       []string            `yaml:"api-keys"`
 	OAuthExcluded map[string][]string `yaml:"oauth-excluded-models"`
 	Compat        []struct {
 		Name     string `yaml:"name"`
@@ -237,6 +204,9 @@ func buildProviders(cfg hubConfig, auths []authFileView) []hubProvider {
 		})
 	}
 	for _, c := range cfg.Compat {
+		if isLegacyFleetProvider("", c.Name) {
+			continue
+		}
 		models := make([]string, 0, len(c.Models))
 		for _, m := range c.Models {
 			id := m.Alias
@@ -262,12 +232,7 @@ func quotaCached() (map[string]providerQuota, error) {
 	now := nowFunc()
 	state.mu.Lock()
 	age := now.Sub(state.quotaCache.at)
-	if !state.quotaCache.at.IsZero() && age >= 0 && age < 15*time.Second {
-		snap, err := state.quotaCache.snap, state.quotaCache.err
-		state.mu.Unlock()
-		return snap, err
-	}
-	if state.quotaCache.fetching {
+	if state.quotaCache.fetching || (!state.quotaCache.at.IsZero() && age >= 0 && age < 15*time.Second) {
 		snap, err := state.quotaCache.snap, state.quotaCache.err
 		state.mu.Unlock()
 		return snap, err
@@ -303,7 +268,7 @@ func buildQuota() []hubQuotaProvider {
 	out := make([]hubQuotaProvider, 0, len(snap))
 	for name, p := range snap {
 		qp := hubQuotaProvider{
-			Name: name, Plan: p.Plan, Stale: p.Stale,
+			Name: name, Plan: p.Plan, Stale: p.Stale || (!p.ExpiresAt.IsZero() && !now.Before(p.ExpiresAt)),
 			Resources: make([]hubQuotaResource, 0, len(p.Resources)),
 		}
 		for rn, r := range p.Resources {
@@ -346,13 +311,14 @@ func pxpipeScope() ([]string, string) {
 			case []any:
 				out := make([]string, 0, len(v))
 				for _, m := range v {
-					if s, ok := m.(string); ok && s != "" {
+					if s, ok := m.(string); ok && strings.TrimSpace(s) != "" {
 						out = append(out, s)
 					}
 				}
 				return out, "config.json"
 			case string:
-				if strings.EqualFold(strings.TrimSpace(v), "off") {
+				switch strings.ToLower(strings.TrimSpace(v)) {
+				case "0", "false", "no", "off", "none":
 					return []string{}, "config.json"
 				}
 			}
@@ -366,31 +332,79 @@ func pxpipeScope() ([]string, string) {
 
 var pxpipeScopeMu sync.Mutex
 
-func writePxpipeScope(models []string) error {
-	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, pxpipeConfigPath)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func writePxpipeScope(path string, models []string) error {
+	doc := map[string]json.RawMessage{}
+	if existing, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(existing, &doc); err != nil {
+			return fmt.Errorf("read pxpipe scope config: %w", err)
+		}
+		if doc == nil {
+			return fmt.Errorf("pxpipe scope config must be a JSON object")
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	raw, err := json.Marshal(map[string]any{"models": models})
+	encodedModels, err := json.Marshal(models)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "pxpipe-config-*.tmp")
+	doc["models"] = encodedModels
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	return replacePxpipeFile(path, raw)
+}
+
+func replacePxpipeFile(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".fleet-pxpipe-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
 	if _, err := tmp.Write(raw); err != nil {
 		tmp.Close()
-		os.Remove(tmpName)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func readPxpipeRemovals(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var removals []string
+	if err := json.Unmarshal(raw, &removals); err != nil {
+		return nil, err
+	}
+	return removals, nil
+}
+
+func writePxpipeRemovals(path string, removals []string) error {
+	if len(removals) == 0 {
+		err := os.Remove(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	raw, err := json.Marshal(removals)
+	if err != nil {
+		return err
+	}
+	return replacePxpipeFile(path, raw)
 }
 
 func pxpipeBaseID(id string) string {
@@ -398,16 +412,6 @@ func pxpipeBaseID(id string) string {
 		return id[i+1:]
 	}
 	return id
-}
-
-func inPxpipeScope(scope []string, served string) bool {
-	base := pxpipeBaseID(served)
-	for _, s := range scope {
-		if s == served || s == base || pxpipeBaseID(s) == base {
-			return true
-		}
-	}
-	return false
 }
 
 func pxpipeStatus() (bool, *bool) {
@@ -435,7 +439,7 @@ func shimUp(cfg pluginConfig) bool {
 	return err == nil && resp != nil && resp.StatusCode == http.StatusOK
 }
 
-func buildHubState() hubState {
+func buildHubState(headers http.Header) hubState {
 	cfg := loadHubConfig()
 	auths := listAuthFiles()
 	scope, scopeSrc := pxpipeScope()
@@ -443,7 +447,7 @@ func buildHubState() hubState {
 	pluginCfg := state.config
 	pace := buildPaceView()
 	state.mu.Unlock()
-	models := servedModels(cfg)
+	models := servedModels(headers)
 	pxpipeReachable, pxpipeCompressing := pxpipeStatus()
 	return hubState{
 		GeneratedAt: nowFunc().UTC().Format(time.RFC3339),
@@ -468,7 +472,7 @@ func buildHubState() hubState {
 			ShimEnabled: pluginCfg.PxpipeEnabled,
 			ShimUp:      shimUp(pluginCfg),
 		},
-		Keys: publicGrantsForHub(),
+		Keys: publicGrantsForHub(headers),
 	}
 }
 
@@ -487,8 +491,8 @@ func jsonResp(v any, code int) ([]byte, error) {
 	})
 }
 
-func hubStateHandler() ([]byte, error) {
-	return jsonResp(buildHubState(), http.StatusOK)
+func hubStateHandler(req *pluginapi.ManagementRequest) ([]byte, error) {
+	return jsonResp(buildHubState(req.Headers), http.StatusOK)
 }
 
 // pxpipeScopeSet persists the scope to config.json and pushes each delta to
@@ -497,38 +501,13 @@ func pxpipeScopeSet(raw []byte) ([]byte, error) {
 	var req struct {
 		Models []string `json:"models"`
 	}
-	if err := json.Unmarshal(raw, &req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil || req.Models == nil {
 		return jsonResp(map[string]string{"error": "invalid_body"}, http.StatusBadRequest)
 	}
 	pxpipeScopeMu.Lock()
 	defer pxpipeScopeMu.Unlock()
 	before, _ := pxpipeScope()
-	if err := writePxpipeScope(req.Models); err != nil {
-		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
-	}
-	want := map[string]bool{}
-	for _, m := range req.Models {
-		want[m] = true
-	}
-	var pushErrs []string
-	for _, m := range before {
-		if !want[m] {
-			if err := pushPxpipeModel(m, false); err != nil {
-				pushErrs = append(pushErrs, m)
-			}
-		}
-	}
-	for _, m := range req.Models {
-		if err := pushPxpipeModel(m, true); err != nil {
-			pushErrs = append(pushErrs, m)
-		}
-	}
-	out := map[string]any{"scope": req.Models, "persisted": true}
-	if len(pushErrs) > 0 {
-		out["live_push_failed"] = pushErrs
-		return jsonResp(out, http.StatusBadGateway)
-	}
-	return jsonResp(out, http.StatusOK)
+	return applyPxpipeScope(req.Models, before, req.Models)
 }
 
 // pxpipeScopeToggle flips one base-model entry in the shared pxpipe scope.
@@ -557,12 +536,70 @@ func pxpipeScopeToggle(raw []byte) ([]byte, error) {
 	for m := range set {
 		next = append(next, m)
 	}
-	if err := writePxpipeScope(next); err != nil {
+	slices.Sort(next)
+	if req.On {
+		return applyPxpipeScope(next, nil, []string{key})
+	}
+	return applyPxpipeScope(next, []string{key}, nil)
+}
+
+// applyPxpipeScope writes removal intent before changing the shared scope.
+// The dashboard receives idempotent on/off requests, so an interrupted relay
+// can be retried from disk on the next scope edit.
+func applyPxpipeScope(models, removalCandidates, enable []string) ([]byte, error) {
+	home, _ := os.UserHomeDir()
+	configPath := filepath.Join(home, pxpipeConfigPath)
+	journalPath := filepath.Join(filepath.Dir(configPath), pxpipeRemovalsFile)
+	pending, err := readPxpipeRemovals(journalPath)
+	if err != nil {
 		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
 	}
-	out := map[string]any{"scope": next, "persisted": true}
-	if err := pushPxpipeModel(key, req.On); err != nil {
-		out["live_push_failed"] = []string{key}
+	wanted := make(map[string]bool, len(models))
+	for _, model := range models {
+		wanted[model] = true
+	}
+	removals := slices.Clone(pending)
+	for _, model := range removalCandidates {
+		if !wanted[model] {
+			removals = append(removals, model)
+		}
+	}
+	slices.Sort(removals)
+	removals = slices.Compact(removals)
+	if !slices.Equal(removals, pending) {
+		if err := writePxpipeRemovals(journalPath, removals); err != nil {
+			return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
+		}
+	}
+	if err := writePxpipeScope(configPath, models); err != nil {
+		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
+	}
+
+	var remaining []string
+	for _, model := range removals {
+		if !wanted[model] {
+			if err := pushPxpipeModel(model, false); err != nil {
+				remaining = append(remaining, model)
+			}
+		}
+	}
+	failed := slices.Clone(remaining)
+	for _, model := range enable {
+		if err := pushPxpipeModel(model, true); err != nil {
+			failed = append(failed, model)
+		}
+	}
+	out := map[string]any{"scope": models, "persisted": true}
+	if len(failed) > 0 {
+		out["live_push_failed"] = failed
+	}
+	if !slices.Equal(removals, remaining) {
+		if err := writePxpipeRemovals(journalPath, remaining); err != nil {
+			out["error"] = err.Error()
+			return jsonResp(out, http.StatusInternalServerError)
+		}
+	}
+	if len(failed) > 0 {
 		return jsonResp(out, http.StatusBadGateway)
 	}
 	return jsonResp(out, http.StatusOK)
@@ -615,15 +652,13 @@ func fleetRelPath(path string) (kind, rel string) {
 
 // managementDispatch routes legacy resource links (unauthenticated) and
 // management JSON/writes (key-gated by the host) by exact registered path.
-func legacyResourcePage(path string) ([]byte, error) { return htmlPage(legacyPage(path)) }
-
-func managementDispatch(req *pluginapi.ManagementRequest, raw []byte) ([]byte, error) {
+func managementDispatch(req *pluginapi.ManagementRequest) ([]byte, error) {
 	kind, rel := fleetRelPath(req.Path)
 	switch {
 	case kind == "resource" && (rel == "/hub" || rel == "/" || rel == "/savings" || rel == "/router" || rel == "/keys"):
-		return legacyResourcePage(rel)
+		return htmlPage(legacyPage(rel))
 	case kind == "management" && rel == "/fleet/state":
-		return hubStateHandler()
+		return hubStateHandler(req)
 	case kind == "management" && rel == "/fleet/savings":
 		return savingsJSON()
 	case kind == "management" && rel == "/fleet/todos" && req.Method == http.MethodGet:
@@ -665,6 +700,9 @@ func pxpipeCompression(raw []byte) ([]byte, error) {
 	})
 	if err != nil || resp == nil {
 		return jsonResp(map[string]string{"error": "pxpipe unreachable"}, http.StatusBadGateway)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return jsonResp(map[string]any{"error": "pxpipe rejected compression update", "upstream_status": resp.StatusCode}, http.StatusBadGateway)
 	}
 	return jsonResp(map[string]any{"compression_enabled": req.Enabled, "upstream_status": resp.StatusCode}, http.StatusOK)
 }

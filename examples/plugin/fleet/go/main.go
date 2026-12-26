@@ -34,7 +34,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +109,7 @@ var state = struct {
 	config                            pluginConfig
 	policies                          map[string]modelFeaturePolicy
 	policyPath                        string
+	policyUnavailable                 bool
 	injections                        int64
 	quota                             quotaSource
 	pace                              paceTracker
@@ -144,22 +144,42 @@ func configure(raw []byte) error {
 			return err
 		}
 	}
-	home, _ := os.UserHomeDir()
+	home, homeErr := os.UserHomeDir()
 	if cfg.PxpipeEvents == "" {
 		cfg.PxpipeEvents = filepath.Join(home, ".pxpipe", "events.jsonl")
 	}
 	if cfg.UsageGain == "" {
 		cfg.UsageGain = filepath.Join(home, ".pi", "agent", "usage-gain.jsonl")
 	}
+	if cfg.ModelPoliciesPath == "" {
+		cfg.ModelPoliciesPath = filepath.Join(home, ".cli-proxy-api", "fleet-policies.json")
+	}
+	configuredPolicyPath := cfg.ModelPoliciesPath
+	for _, path := range []*string{&cfg.PxpipeEvents, &cfg.UsageGain, &cfg.ModelPoliciesPath} {
+		slashPath := filepath.ToSlash(*path)
+		if slashPath == "~" || strings.HasPrefix(slashPath, "~/") {
+			if homeErr != nil {
+				return fmt.Errorf("expand Fleet configuration path: %w", homeErr)
+			}
+			*path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(slashPath, "~"), "/"))
+		}
+	}
 	if cfg.PxpipeURL == "" {
 		cfg.PxpipeURL = "http://127.0.0.1:47822"
 	}
-	policyPath := featurePolicyPath(cfg)
-	policies, err := loadModelPolicies(policyPath)
-	if err != nil {
-		return fmt.Errorf("load fleet model policies: %w", err)
+	policyPath := cfg.ModelPoliciesPath
+	if configuredPolicyPath != policyPath {
+		if _, err := os.Stat(policyPath); os.IsNotExist(err) {
+			// Keep using existing overrides until the operator moves them.
+			if _, err := os.Lstat(configuredPolicyPath); !os.IsNotExist(err) {
+				policyPath = configuredPolicyPath
+			}
+		}
 	}
+	policies, err := loadModelPolicies(policyPath)
+	// A registration error would leave the host serving without grant checks.
 	state.mu.Lock()
+	state.policyUnavailable = err != nil
 	state.config = cfg
 	state.policies = policies
 	state.policyPath = policyPath
@@ -176,21 +196,8 @@ const ponytailText = "Choose the laziest solution that actually works: prefer de
 
 // styleOwnerMarker marks a request whose system prompt already owns the
 // caveman/ponytail style directive (Pi's SYSTEM.md carries it). The proxy
-// skips re-injecting so the model sees one copy. The marker travels inside
-// the request body so it works across every client protocol; like
-// pxpipeMarker it is a cooperation contract, not a security boundary.
+// skips re-injecting so the model sees one copy of the directive.
 const styleOwnerMarker = "fleet-style-owner"
-
-func instructionText(cfg pluginConfig) string {
-	var parts []string
-	if cfg.Caveman {
-		parts = append(parts, cavemanText)
-	}
-	if cfg.Ponytail {
-		parts = append(parts, ponytailText)
-	}
-	return strings.Join(parts, "\n\n")
-}
 
 // instructionsForModel resolves the policy once and returns the text together
 // with which instructions it holds, so reported flags match the inserted body.
@@ -217,25 +224,34 @@ func modelAllowed(model string, prefixes []string) bool {
 	return false
 }
 
-// inject prepends text into the request body's system context. The body shape
-// is detected by key presence — the protocol translation layer handles the
-// rest downstream.
+// inject adds text to the request's system context according to its source format.
 func inject(text, format string, body []byte) ([]byte, bool) {
 	if text == "" || len(body) == 0 {
 		return body, false
 	}
 	var doc map[string]any
-	if json.Unmarshal(body, &doc) != nil || doc == nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&doc) != nil || doc == nil || len(bytes.Trim(body[decoder.InputOffset():], " \t\r\n")) != 0 {
 		return body, false
 	}
 	var out []byte
 	var changed bool
 	switch format {
 	case "openai":
+		if hasStyleOwnerMessage(doc["messages"]) {
+			return body, false
+		}
 		out, changed = injectOpenAI(text, doc)
 	case "claude":
+		if hasStyleOwnerText(doc["system"]) {
+			return body, false
+		}
 		out, changed = injectAnthropic(text, doc)
 	case "openai-response", "codex":
+		if hasStyleOwnerText(doc["instructions"]) || hasStyleOwnerMessage(doc["input"]) {
+			return body, false
+		}
 		out, changed = injectResponses(text, doc)
 	default:
 		return body, false
@@ -244,6 +260,39 @@ func inject(text, format string, body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return out, true
+}
+
+func hasStyleOwnerMessage(value any) bool {
+	messages, _ := value.([]any)
+	for _, item := range messages {
+		message, _ := item.(map[string]any)
+		role, _ := message["role"].(string)
+		kind, _ := message["type"].(string)
+		if (role == "system" || role == "developer") && (kind == "" || kind == "message") &&
+			hasStyleOwnerText(message["content"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStyleOwnerText(value any) bool {
+	switch content := value.(type) {
+	case string:
+		return strings.Contains(content, styleOwnerMarker)
+	case []any:
+		for _, item := range content {
+			block, _ := item.(map[string]any)
+			switch block["type"] {
+			case "text", "input_text":
+				text, _ := block["text"].(string)
+				if strings.Contains(text, styleOwnerMarker) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func injectOpenAI(text string, doc map[string]any) ([]byte, bool) {
@@ -348,9 +397,18 @@ func handleMethod(method string, request []byte) (out []byte, err error) {
 			{"Path":"/router","Menu":"","Description":"Legacy route to the Fleet console."}
 		]}`)
 	case "management.handle":
-		var req pluginapi.ManagementRequest
-		_ = json.Unmarshal(request, &req)
-		return managementDispatch(&req, request)
+		var req struct {
+			pluginapi.ManagementRequest
+			HostCallbackID string `json:"host_callback_id"`
+		}
+		if err := json.Unmarshal(request, &req); err != nil {
+			return nil, err
+		}
+		if req.Headers == nil {
+			req.Headers = make(http.Header)
+		}
+		req.Headers.Set(callbackMetadata, req.HostCallbackID)
+		return managementDispatch(&req.ManagementRequest)
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method), nil
 	}
@@ -404,31 +462,25 @@ func buildRegistration() pluginRegistration {
 	}
 }
 
+type fleetRequestInterceptRequest struct {
+	pluginapi.RequestInterceptRequest
+	AuthenticatedPrincipalHash *string
+}
+
 func intercept(raw []byte) ([]byte, error) {
-	var req pluginapi.RequestInterceptRequest
+	var req fleetRequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if raw, hit, err := terminateUnusable(req); hit || err != nil {
+	if raw, hit, err := requestDenial(req); hit || err != nil {
 		return raw, err
-	}
-	if !grantAllowsRequest(extractAPIKey(req.Headers, req.Metadata), req.Model, req.RequestedModel) {
-		return okEnvelope(pluginapi.RequestInterceptResponse{
-			Headers:         req.Headers,
-			Body:            req.Body,
-			Terminate:       true,
-			StatusCode:      http.StatusForbidden,
-			ResponseHeaders: http.Header{"Content-Type": []string{"application/json"}},
-			ResponseBody:    deniedModelBody,
-		})
 	}
 	state.mu.Lock()
 	cfg := state.config
 	state.pace.markRunning(req.RequestID, req.Model)
 	state.mu.Unlock()
 	body := pxpipeTransform(cfg, req.SourceFormat, req.Model, req.Body)
-	clientOwnsStyle := bytes.Contains(body, []byte(styleOwnerMarker))
-	if !clientOwnsStyle && (modelAllowed(req.Model, cfg.Models) || modelAllowed(req.RequestedModel, cfg.Models)) {
+	if modelAllowed(req.Model, cfg.Models) || modelAllowed(req.RequestedModel, cfg.Models) {
 		// Resolved before locking: modelFeatureEnabled takes state.mu.
 		text, caveman, ponytail := instructionsForModel(cfg, req.Model)
 		if injected, ok := inject(text, req.SourceFormat, body); ok {
@@ -444,39 +496,70 @@ func intercept(raw []byte) ([]byte, error) {
 }
 
 func interceptAfter(raw []byte) ([]byte, error) {
-	var req pluginapi.RequestInterceptRequest
+	var req fleetRequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if rawOut, hit, err := terminateUnusable(req); hit || err != nil {
+	if rawOut, hit, err := requestDenial(req); hit || err != nil {
 		return rawOut, err
-	}
-	if !grantAllowsRequest(extractAPIKey(req.Headers, req.Metadata), req.Model, req.RequestedModel) {
-		return okEnvelope(pluginapi.RequestInterceptResponse{
-			Headers:         req.Headers,
-			Body:            req.Body,
-			Terminate:       true,
-			StatusCode:      http.StatusForbidden,
-			ResponseHeaders: http.Header{"Content-Type": []string{"application/json"}},
-			ResponseBody:    deniedModelBody,
-		})
 	}
 	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
 }
 
+func requestDenial(req fleetRequestInterceptRequest) ([]byte, bool, error) {
+	state.mu.Lock()
+	unavailable := state.policyUnavailable
+	state.mu.Unlock()
+	statusCode, responseBody := http.StatusForbidden, deniedModelBody
+	if req.AuthenticatedPrincipalHash == nil {
+		statusCode = http.StatusServiceUnavailable
+		responseBody = []byte(`{"error":{"message":"Install the matching CLIProxyAPI host and Fleet plugin together.","type":"server_error","code":"fleet_host_upgrade_required"}}`)
+	} else if unavailable {
+		statusCode = http.StatusServiceUnavailable
+		responseBody = []byte(`{"error":{"message":"Check the Fleet model policy file and reload configuration.","type":"server_error","code":"fleet_policy_unavailable"}}`)
+	} else {
+		if raw, hit, err := terminateUnusable(req.RequestInterceptRequest); hit || err != nil {
+			return raw, hit, err
+		}
+		if grantAllowsRequest(*req.AuthenticatedPrincipalHash, req.RequestInterceptRequest) {
+			return nil, false, nil
+		}
+	}
+	raw, err := okEnvelope(pluginapi.RequestInterceptResponse{
+		Headers:         req.Headers,
+		Body:            req.Body,
+		Terminate:       true,
+		StatusCode:      statusCode,
+		ResponseHeaders: http.Header{"Content-Type": []string{"application/json"}},
+		ResponseBody:    responseBody,
+	})
+	return raw, true, err
+}
+
 func interceptModelsResponse(raw []byte) ([]byte, error) {
-	var req pluginapi.ResponseInterceptRequest
+	var req struct {
+		pluginapi.ResponseInterceptRequest
+		AuthenticatedPrincipalHash *string
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	secret := extractAPIKey(req.RequestHeaders, req.Metadata)
-	g, err := grantForSecret(secret)
-	allow := func(id string) bool { return allowServedModel(id, g) }
-	if err != nil {
-		allow = func(string) bool { return false }
+	resp := pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: req.Body}
+	catalog := req.ModelCatalog
+	if req.AuthenticatedPrincipalHash == nil && req.Model == "" && req.RequestedModel == "" {
+		// Older hosts leave both model fields empty when intercepting a catalog.
+		catalog = true
 	}
-	body := filterModelList(req.Body, allow)
-	return okEnvelope(pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: body})
+	if catalog {
+		allow := func(string) bool { return false }
+		if req.AuthenticatedPrincipalHash != nil {
+			if grant, err := grantForHash(*req.AuthenticatedPrincipalHash); err == nil {
+				allow = func(id string) bool { return allowServedModel(id, grant) }
+			}
+		}
+		resp.Body = filterModelList(req.Body, req.SourceFormat, allow)
+	}
+	return okEnvelope(resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +572,7 @@ type pxEvent struct {
 	Status            int    `json:"status"`
 	OrigChars         *int64 `json:"orig_chars"`
 	OutgoingTextChars *int64 `json:"outgoing_text_chars"`
+	CompressedChars   int64  `json:"compressed_chars"`
 	InputTokens       int64  `json:"input_tokens"`
 	OutputTokens      int64  `json:"output_tokens"`
 }
@@ -537,6 +621,9 @@ func recentPxpipeRows(path string) []map[string]any {
 		if e.OutgoingTextChars != nil {
 			row["outgoing_text_chars"] = *e.OutgoingTextChars
 		}
+		if e.CompressedChars > 0 {
+			row["compressed_chars"] = e.CompressedChars
+		}
 		rows = append(rows, row)
 		if len(rows) > 10 {
 			rows = rows[len(rows)-10:]
@@ -549,14 +636,21 @@ func recentPxpipeRows(path string) []map[string]any {
 }
 
 type pxStats struct {
-	Requests     int64            `json:"requests"`
-	Compressed   int64            `json:"compressed"`
-	CharsBefore  int64            `json:"chars_before"`
-	CharsAfter   int64            `json:"chars_after"`
-	SavedPct     float64          `json:"saved_pct"`
-	InputTokens  int64            `json:"input_tokens"`
-	OutputTokens int64            `json:"output_tokens"`
-	ByModel      map[string]int64 `json:"saved_chars_by_model"`
+	Requests               int64            `json:"requests"`
+	Compressed             int64            `json:"compressed"`
+	Measured               int64            `json:"measured"`
+	CompressedChars        int64            `json:"compressed_chars"`
+	CompressedCharsByModel map[string]int64 `json:"compressed_chars_by_model"`
+	InputTokens            int64            `json:"input_tokens"`
+	OutputTokens           int64            `json:"output_tokens"`
+
+	// Existing clients expect these fields. pxpipe does not log comparable
+	// before and after character totals, so they carry no measured reduction.
+	SavingsMeasured   bool             `json:"savings_measured"`
+	CharsBefore       int64            `json:"chars_before"`
+	CharsAfter        int64            `json:"chars_after"`
+	SavedPct          float64          `json:"saved_pct"`
+	SavedCharsByModel map[string]int64 `json:"saved_chars_by_model"`
 }
 
 type ugStats struct {
@@ -568,62 +662,60 @@ type ugStats struct {
 
 var savingsMemo struct {
 	mu    sync.Mutex
-	pxKey string
-	ugKey string
+	pxKey savingsFileKey
+	ugKey savingsFileKey
 	px    pxStats
 	ug    ugStats
 }
 
-func fileKey(path string) string {
+type savingsFileKey struct {
+	path       string
+	modifiedAt time.Time
+	size       int64
+}
+
+func fileKey(path string) savingsFileKey {
 	st, err := os.Stat(path)
 	if err != nil {
-		return ""
+		return savingsFileKey{}
 	}
-	return fmt.Sprintf("%d:%d", st.ModTime().UnixNano(), st.Size())
+	return savingsFileKey{path: path, modifiedAt: st.ModTime(), size: st.Size()}
 }
 
 func savingsJSON() ([]byte, error) {
-	px, ug, inj, err := loadSavings()
-	if err != nil {
-		return nil, err
-	}
 	state.mu.Lock()
 	cfg := state.config
 	state.mu.Unlock()
+	px, ug, err := loadSavings(cfg)
+	if err != nil {
+		return nil, err
+	}
+	lastEdit := lastInstructionEdit()
 	payload := map[string]any{
 		"pxpipe":                  px,
 		"subagent_context":        ug,
-		"injections_this_process": inj,
-		"last_instruction_edit":   lastInstructionEdit(),
+		"injections_this_process": lastEdit["count"],
+		"last_instruction_edit":   lastEdit,
 		"recent_pxpipe":           recentPxpipeRows(cfg.PxpipeEvents),
-		"note":                    "Historical local logs, not attributed to this proxy route. Character/byte reductions exclude image token cost and do not measure token or dollar savings. Injection counts record body edits, not model compliance or savings. A body edit is not model compliance.",
+		"note":                    "Historical local logs, not attributed to this proxy route. Pxpipe records text converted to images. Comparable before and after sizes are unavailable. Character and byte totals do not measure token or dollar savings. Injection counts record body edits, not model compliance.",
 	}
-	out, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	return okEnvelope(pluginapi.ManagementResponse{
-		StatusCode: http.StatusOK,
-		Headers:    http.Header{"Content-Type": []string{"application/json"}},
-		Body:       out,
-	})
+	return jsonResp(payload, http.StatusOK)
 }
 
-func loadSavings() (pxStats, ugStats, int64, error) {
-	state.mu.Lock()
-	cfg := state.config
-	inj := state.injections
-	state.mu.Unlock()
+func loadSavings(cfg pluginConfig) (pxStats, ugStats, error) {
 	pxKey, ugKey := fileKey(cfg.PxpipeEvents), fileKey(cfg.UsageGain)
 	savingsMemo.mu.Lock()
-	if pxKey != "" && ugKey != "" && pxKey == savingsMemo.pxKey && ugKey == savingsMemo.ugKey {
+	if pxKey.path != "" && ugKey.path != "" && pxKey == savingsMemo.pxKey && ugKey == savingsMemo.ugKey {
 		px, ug := savingsMemo.px, savingsMemo.ug
 		savingsMemo.mu.Unlock()
-		return px, ug, inj, nil
+		return px, ug, nil
 	}
 	savingsMemo.mu.Unlock()
 
-	px := pxStats{ByModel: map[string]int64{}}
+	px := pxStats{
+		CompressedCharsByModel: map[string]int64{},
+		SavedCharsByModel:      map[string]int64{},
+	}
 
 	if f, err := os.Open(cfg.PxpipeEvents); err == nil {
 		sc := bufio.NewScanner(f)
@@ -636,23 +728,22 @@ func loadSavings() (pxStats, ugStats, int64, error) {
 			px.Requests++
 			px.InputTokens += e.InputTokens
 			px.OutputTokens += e.OutputTokens
-			if e.Compressed && e.Status >= 200 && e.Status < 300 && e.OrigChars != nil && e.OutgoingTextChars != nil && *e.OrigChars > 0 && *e.OutgoingTextChars >= 0 {
+			if e.Compressed && e.Status >= 200 && e.Status < 300 {
 				px.Compressed++
-				px.CharsBefore += *e.OrigChars
-				px.CharsAfter += *e.OutgoingTextChars
-				px.ByModel[e.Model] += *e.OrigChars - *e.OutgoingTextChars
+				if e.CompressedChars > 0 {
+					px.Measured++
+					px.CompressedChars += e.CompressedChars
+					px.CompressedCharsByModel[e.Model] += e.CompressedChars
+				}
 			}
 		}
 		errScan := sc.Err()
 		errClose := f.Close()
 		if errScan != nil || errClose != nil {
-			return pxStats{}, ugStats{}, 0, fmt.Errorf("telemetry read failed; measurements unavailable")
+			return pxStats{}, ugStats{}, fmt.Errorf("telemetry read failed; measurements unavailable")
 		}
 	} else {
-		return pxStats{}, ugStats{}, 0, fmt.Errorf("telemetry unavailable; measurements not reported")
-	}
-	if px.CharsBefore > 0 {
-		px.SavedPct = float64(px.CharsBefore-px.CharsAfter) / float64(px.CharsBefore) * 100
+		return pxStats{}, ugStats{}, fmt.Errorf("telemetry unavailable; measurements not reported")
 	}
 
 	ug := ugStats{}
@@ -671,10 +762,10 @@ func loadSavings() (pxStats, ugStats, int64, error) {
 		errScan := sc.Err()
 		errClose := f.Close()
 		if errScan != nil || errClose != nil {
-			return pxStats{}, ugStats{}, 0, fmt.Errorf("telemetry read failed; measurements unavailable")
+			return pxStats{}, ugStats{}, fmt.Errorf("telemetry read failed; measurements unavailable")
 		}
 	} else {
-		return pxStats{}, ugStats{}, 0, fmt.Errorf("telemetry unavailable; measurements not reported")
+		return pxStats{}, ugStats{}, fmt.Errorf("telemetry unavailable; measurements not reported")
 	}
 	if ug.Before > 0 {
 		ug.SavedPct = float64(ug.Before-ug.After) / float64(ug.Before) * 100
@@ -683,47 +774,7 @@ func loadSavings() (pxStats, ugStats, int64, error) {
 	savingsMemo.pxKey, savingsMemo.ugKey = pxKey, ugKey
 	savingsMemo.px, savingsMemo.ug = px, ug
 	savingsMemo.mu.Unlock()
-	return px, ug, inj, nil
-}
-
-// modelRow is one line of the per-model reduction table.
-type modelRow struct {
-	Model   string
-	Reduced int64
-}
-
-// savingsView is the page data shape: measured pxpipe and subagent-context
-// reductions, the process injection count, and sorted per-model rows.
-type savingsView struct {
-	Px         pxStats
-	Ug         ugStats
-	Injections int64
-	Models     []modelRow
-}
-
-func newSavingsView(px pxStats, ug ugStats, inj int64) savingsView {
-	models := make([]modelRow, 0, len(px.ByModel))
-	for m, n := range px.ByModel {
-		models = append(models, modelRow{Model: m, Reduced: n})
-	}
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].Reduced != models[j].Reduced {
-			return models[i].Reduced > models[j].Reduced
-		}
-		return models[i].Model < models[j].Model
-	})
-	return savingsView{Px: px, Ug: ug, Injections: inj, Models: models}
-}
-
-func humanize(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
-	case n >= 1_000:
-		return fmt.Sprintf("%.1fk", float64(n)/1_000)
-	default:
-		return fmt.Sprintf("%d", n)
-	}
+	return px, ug, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -756,13 +807,6 @@ func okEnvelopeJSON(result string) ([]byte, error) {
 
 func errorEnvelope(code, message string) []byte {
 	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: code, Message: message}})
-	return raw
-}
-
-func errorEnvelopeStatus(code, message string, status int, retryable bool) []byte {
-	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{
-		Code: code, Message: message, HTTPStatus: status, Retryable: retryable,
-	}})
 	return raw
 }
 

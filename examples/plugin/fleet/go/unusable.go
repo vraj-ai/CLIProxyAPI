@@ -76,9 +76,6 @@ func allowServedModel(id string, g *fleetKeyGrant) bool {
 	if lookupUnusable(id) != nil {
 		return false
 	}
-	if g == nil {
-		return true
-	}
 	return catalogAllows(g, id)
 }
 

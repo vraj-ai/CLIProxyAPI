@@ -85,12 +85,6 @@ func buildPaceView() paceView {
 		}
 	}
 	out.Running = running
-	if out.Model == "" && len(running) > 0 {
-		out.TPS = 0
-		out.OutputTokens = 0
-		out.LatencyMS = 0
-		out.At = ""
-	}
 	return out
 }
 
@@ -108,9 +102,8 @@ func handleUsage(raw []byte) ([]byte, error) {
 	converted.Detail.OutputTokens = record.Detail.OutputTokens
 	state.mu.Lock()
 	state.pace.observe(converted)
-	running := buildPaceView()
 	state.mu.Unlock()
-	return okEnvelope(running)
+	return okEnvelopeJSON("{}")
 }
 
 func handleRequestComplete(raw []byte) ([]byte, error) {

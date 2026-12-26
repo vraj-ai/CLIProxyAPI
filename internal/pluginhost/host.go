@@ -73,6 +73,7 @@ type Host struct {
 	activePluginPaths      map[string]string
 	cleanupFilesPending    bool
 	runtimeConfig          *config.Config
+	fleetListener          fleetListener
 	authManager            *coreauth.Manager
 	modelExecutor          modelExecutor
 	modelClientIDs         map[string]struct{}

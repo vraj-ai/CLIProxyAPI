@@ -24,43 +24,39 @@ func freezeNow(t *testing.T) {
 	t.Cleanup(func() { nowFunc = old })
 }
 
-// freshProvider builds a healthy consumption window anchored at testNow.
-func freshProvider(remaining float64) providerQuota {
-	return freshProviderAt(remaining, nowFunc())
-}
-
-func freshProviderAt(remaining float64, anchor time.Time) providerQuota {
-	return providerQuota{
-		FetchedAt: anchor.Add(-time.Minute),
-		ExpiresAt: anchor.Add(5 * time.Minute),
-		Resources: map[string]quotaResource{
-			"weekly": {Kind: "consumption", Remaining: remaining, Limit: 100,
-				ResetsAt: anchor.Add(7 * 24 * time.Hour), WindowSeconds: 604800, Unit: "percent"},
-		},
-	}
-}
-
-func healthyQuota() map[string]providerQuota {
-	return map[string]providerQuota{
-		"codex": freshProvider(80), "devin": freshProvider(80),
-		"grok": freshProvider(80), "claude": freshProvider(80),
-		"opencode": freshProvider(80),
-	}
+func useQuotaSource(t *testing.T, src quotaSource) {
+	t.Helper()
+	state.mu.Lock()
+	oldQuota, oldCache := state.quota, state.quotaCache
+	state.quota = src
+	state.quotaCache.at = time.Time{}
+	state.quotaCache.snap = nil
+	state.quotaCache.err = nil
+	state.quotaCache.fetching = false
+	state.mu.Unlock()
+	t.Cleanup(func() {
+		state.mu.Lock()
+		state.quota, state.quotaCache = oldQuota, oldCache
+		state.mu.Unlock()
+	})
 }
 
 // Real `openusage --force` output captured 2026-09-12, trimmed to the fields
 // the normalizer consumes. Proves the wire schema, not a guess at it.
 const realOpenusageFixture = `{"errors":[],"generatedAt":"2026-09-12T16:45:27.328Z","providers":{"codex":{"displayName":"Codex","expiresAt":"2026-09-12T16:50:23.372Z","fetchedAt":"2026-09-12T16:45:23.372Z","plan":"Plus","resources":{"credits":{"available":0,"kind":"balance","unit":"credits"},"session":{"kind":"consumption","limit":100,"remaining":36,"resetsAt":"2026-09-12T19:37:27.000Z","unit":"percent","used":64,"utilization":0.64,"windowSeconds":18000},"weekly":{"kind":"consumption","limit":100,"remaining":79,"resetsAt":"2026-09-19T09:37:27.000Z","unit":"percent","used":21,"utilization":0.21,"windowSeconds":604800}},"stale":false},"grok":{"displayName":"Grok","expiresAt":"2026-09-12T16:50:22.857Z","fetchedAt":"2026-09-12T16:45:22.857Z","plan":"X Premium+","resources":{"weekly":{"kind":"consumption","limit":100,"remaining":94,"resetsAt":"2026-09-17T13:32:42.093Z","unit":"percent","used":6,"utilization":0.06,"windowSeconds":604800}},"stale":false},"openrouter":{"displayName":"OpenRouter","expiresAt":"2026-09-12T16:50:22.379Z","fetchedAt":"2026-09-12T16:45:22.379Z","plan":"Pay as you go","resources":{"balance":{"available":5.47,"kind":"balance","unit":"usd"}},"stale":false}},"schema":"openusage.limits.v1"}`
 
-func TestParseOpenusageCorruptExpiryIsStale(t *testing.T) {
-	snap, err := parseOpenusage([]byte(`{"schema":"openusage.limits.v1","providers":{"codex":{"plan":"Plus","fetchedAt":"nope","expiresAt":"also-nope","stale":false,"resources":{"weekly":{"kind":"consumption","limit":100,"remaining":80,"resetsAt":"bad","windowSeconds":604800}}}}}`))
+func TestParseOpenusageCorruptTimesAreStale(t *testing.T) {
+	snap, err := parseOpenusage([]byte(`{"schema":"openusage.limits.v1","providers":{
+		"bad-expiry":{"fetchedAt":"2026-09-12T12:00:00Z","expiresAt":"invalid","resources":{"weekly":{"resetsAt":"2026-09-19T12:00:00Z"}}},
+		"bad-reset":{"fetchedAt":"2026-09-12T12:00:00Z","expiresAt":"2026-09-12T12:05:00Z","resources":{"weekly":{"resetsAt":"invalid"}}}
+	}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !snap["codex"].Stale {
-		t.Fatal("corrupt timestamps must fail closed as stale")
+	if !snap["bad-expiry"].Stale || !snap["bad-reset"].Stale {
+		t.Fatalf("each corrupt timestamp must independently mark its provider stale: %+v", snap)
 	}
-	if !snap["codex"].ExpiresAt.IsZero() {
+	if !snap["bad-expiry"].ExpiresAt.IsZero() {
 		t.Fatal("unparseable expiry must not become a real time")
 	}
 }
