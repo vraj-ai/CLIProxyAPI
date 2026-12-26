@@ -1062,6 +1062,9 @@ type RequestInterceptRequest struct {
 	ToFormat string
 	// Model is the current execution model. After credential selection this is the selected upstream model.
 	Model string
+	// AuthPrefixedModel is the public route when Model differs only by removal of the selected credential's prefix.
+	// It is empty before credential selection and when execution selects a different model.
+	AuthPrefixedModel string
 	// RequestedModel is the client-requested model before alias/model-pool rewriting.
 	RequestedModel string
 	// Stream reports whether the request expects streaming output.

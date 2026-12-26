@@ -109,6 +109,8 @@ type RequestAfterAuthInterceptRequest struct {
 	ToFormat sdktranslator.Format
 	// Model is the selected upstream model for this attempt.
 	Model string
+	// AuthPrefixedModel is the public route when Model differs only by removal of the selected credential's prefix.
+	AuthPrefixedModel string
 	// RequestedModel is the client-requested model before alias/model-pool rewriting.
 	RequestedModel string
 	// Stream reports whether the request expects streaming output.

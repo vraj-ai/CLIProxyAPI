@@ -108,7 +108,7 @@ func TestCorruptGrantStore(t *testing.T) {
 	if _, err := loadGrantStore(); err == nil {
 		t.Fatal("corrupt store must error")
 	}
-	if grantAllowsRequest(hashSecret("sk-flt-deadbeefdeadbeefdeadbeefdeadbeef"), "openai/gpt-6-astra", "") {
+	if grantAllowsRequest(hashSecret("sk-flt-deadbeefdeadbeefdeadbeefdeadbeef"), pluginapi.RequestInterceptRequest{Model: "openai/gpt-6-astra"}) {
 		t.Fatal("corrupt store must fail closed for enforcement")
 	}
 }
@@ -147,7 +147,8 @@ func TestLegacySyntheticModelNeverAppearsOrPassesGrant(t *testing.T) {
 	if strings.Contains(string(filtered), "cpa router") || !strings.Contains(string(filtered), "openai/gpt-6-astra") {
 		t.Fatalf("legacy synthetic model filtering = %s", filtered)
 	}
-	if grantAllowsRequest("", "cpa router", "") || grantAllowsRequest("", "", "cpa router") {
+	if grantAllowsRequest("", pluginapi.RequestInterceptRequest{Model: "cpa router"}) ||
+		grantAllowsRequest("", pluginapi.RequestInterceptRequest{RequestedModel: "cpa router"}) {
 		t.Fatal("legacy synthetic model passed request grant checks")
 	}
 }
@@ -185,6 +186,54 @@ func TestInterceptDeniesOutOfGrant(t *testing.T) {
 			req.Body = []byte(`{"model":"openai/gpt-6-astra","messages":[]}`)
 			if runIntercept(t, method, req).Terminate {
 				t.Fatal("allowed model terminated")
+			}
+		})
+	}
+}
+
+func TestGeminiGrantAuthorizesDiscoveredPrefixedModel(t *testing.T) {
+	useGrantTestStore(t)
+	const upstreamModel = "gemini-2.5-pro"
+	const publicModel = "team-a/" + upstreamModel
+	const otherRoute = "team-b/" + upstreamModel
+	principalHash := hashSecret("test-prefixed-gemini-key")
+	grant := fleetKeyGrant{ID: "k_gemini", KeyHash: principalHash, Mode: grantModeList, Models: []string{publicModel}}
+	if err := saveGrantStore(fleetKeyStore{Grants: []fleetKeyGrant{grant}}); err != nil {
+		t.Fatal(err)
+	}
+	listed := runCatalogIntercept(t, pluginapi.ResponseInterceptRequest{
+		SourceFormat:               "gemini",
+		ModelCatalog:               true,
+		AuthenticatedPrincipalHash: principalHash,
+		Body: []byte(`{"models":[{"name":"models/` + publicModel + `"},{"name":"models/` + upstreamModel +
+			`"},{"name":"models/` + otherRoute + `"}]}`),
+	})
+	if want := `{"models":[{"name":"models/` + publicModel + `"}]}`; string(listed.Body) != want {
+		t.Fatalf("catalog = %s, want %s", listed.Body, want)
+	}
+
+	for _, tc := range []struct {
+		name, method, requested, model, authPrefixed string
+		status                                       int
+	}{
+		{"public request", pluginabi.MethodRequestInterceptBefore, publicModel, publicModel, "", 0},
+		{"prefix removed by credential", pluginabi.MethodRequestInterceptAfter, publicModel, upstreamModel, publicModel, 0},
+		{"bare request", pluginabi.MethodRequestInterceptBefore, upstreamModel, upstreamModel, "", http.StatusForbidden},
+		{"unapproved request to approved route", pluginabi.MethodRequestInterceptAfter, upstreamModel, upstreamModel, publicModel, http.StatusForbidden},
+		{"identical model on another route", pluginabi.MethodRequestInterceptAfter, publicModel, upstreamModel, otherRoute, http.StatusForbidden},
+		{"unverified prefix match", pluginabi.MethodRequestInterceptAfter, publicModel, upstreamModel, "", http.StatusForbidden},
+		{"alias to a different model", pluginabi.MethodRequestInterceptAfter, publicModel, "gemini-2.5-flash", "", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runIntercept(t, tc.method, pluginapi.RequestInterceptRequest{
+				SourceFormat:               "gemini",
+				Model:                      tc.model,
+				RequestedModel:             tc.requested,
+				AuthPrefixedModel:          tc.authPrefixed,
+				AuthenticatedPrincipalHash: principalHash,
+			})
+			if resp.Terminate != (tc.status != 0) || resp.StatusCode != tc.status {
+				t.Fatalf("terminate = %v, status = %d, want %d", resp.Terminate, resp.StatusCode, tc.status)
 			}
 		})
 	}
@@ -421,7 +470,8 @@ func TestFleetKeyCreateListRestrictRevoke(t *testing.T) {
 		t.Fatalf("patch %d %s", patched.StatusCode, patched.Body)
 	}
 	principalHash := hashSecret(secret)
-	if !grantAllowsRequest(principalHash, "openai/gpt-6-astra", "") || grantAllowsRequest(principalHash, "xai/grok-4.6", "") {
+	if !grantAllowsRequest(principalHash, pluginapi.RequestInterceptRequest{Model: "openai/gpt-6-astra"}) ||
+		grantAllowsRequest(principalHash, pluginapi.RequestInterceptRequest{Model: "xai/grok-4.6"}) {
 		t.Fatal("patch did not persist the effective model restriction")
 	}
 

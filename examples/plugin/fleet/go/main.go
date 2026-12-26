@@ -512,7 +512,7 @@ func requestDenial(req fleetRequestInterceptRequest) ([]byte, bool, error) {
 		if raw, hit, err := terminateUnusable(req.RequestInterceptRequest); hit || err != nil {
 			return raw, hit, err
 		}
-		if grantAllowsRequest(*req.AuthenticatedPrincipalHash, req.Model, req.RequestedModel) {
+		if grantAllowsRequest(*req.AuthenticatedPrincipalHash, req.RequestInterceptRequest) {
 			return nil, false, nil
 		}
 	}

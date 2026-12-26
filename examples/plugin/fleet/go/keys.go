@@ -13,6 +13,7 @@ import (
 	"time"
 
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v7/internal/client/claude/models"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
 const (
@@ -246,8 +247,8 @@ func grantForHash(principalHash string) (*fleetKeyGrant, error) {
 	return nil, nil
 }
 
-func grantAllowsRequest(principalHash, model, requested string) bool {
-	if isLegacyFleetModel(model) || isLegacyFleetModel(requested) {
+func grantAllowsRequest(principalHash string, req pluginapi.RequestInterceptRequest) bool {
+	if isLegacyFleetModel(req.Model) || isLegacyFleetModel(req.RequestedModel) || isLegacyFleetModel(req.AuthPrefixedModel) {
 		return false
 	}
 	g, err := grantForHash(principalHash)
@@ -260,10 +261,14 @@ func grantAllowsRequest(principalHash, model, requested string) bool {
 	if g.Disabled {
 		return false
 	}
+	model := req.Model
+	if req.AuthPrefixedModel != "" {
+		model = req.AuthPrefixedModel
+	}
 	if model != "" && !catalogAllows(g, model) {
 		return false
 	}
-	if requested != "" && !catalogAllows(g, requested) {
+	if req.RequestedModel != "" && !catalogAllows(g, req.RequestedModel) {
 		return false
 	}
 	return true
