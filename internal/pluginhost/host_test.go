@@ -580,6 +580,30 @@ func TestRPCInterceptorsIncludeHostCallbackID(t *testing.T) {
 	}
 }
 
+func TestRPCInterceptorsEncodeAnonymousPrincipal(t *testing.T) {
+	client := &capturePluginClient{}
+	adapter := &rpcPluginAdapter{host: New(), client: client}
+	ctx := context.Background()
+	if _, err := adapter.InterceptRequestBeforeAuth(ctx, pluginapi.RequestInterceptRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.InterceptRequestAfterAuth(ctx, pluginapi.RequestInterceptRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.InterceptResponse(ctx, pluginapi.ResponseInterceptRequest{ModelCatalog: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter, pluginabi.MethodResponseInterceptAfter} {
+		var wire struct{ AuthenticatedPrincipalHash *string }
+		if err := json.Unmarshal(client.requests[method], &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire.AuthenticatedPrincipalHash == nil || *wire.AuthenticatedPrincipalHash != "" {
+			t.Fatalf("%s must send an explicit empty principal for anonymous requests", method)
+		}
+	}
+}
+
 func TestRPCManagementIncludesHostCallbackID(t *testing.T) {
 	client := &capturePluginClient{}
 	host := New()

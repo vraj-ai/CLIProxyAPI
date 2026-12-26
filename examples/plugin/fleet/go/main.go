@@ -444,8 +444,13 @@ func buildRegistration() pluginRegistration {
 	}
 }
 
+type fleetRequestInterceptRequest struct {
+	pluginapi.RequestInterceptRequest
+	AuthenticatedPrincipalHash *string
+}
+
 func intercept(raw []byte) ([]byte, error) {
-	var req pluginapi.RequestInterceptRequest
+	var req fleetRequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -473,7 +478,7 @@ func intercept(raw []byte) ([]byte, error) {
 }
 
 func interceptAfter(raw []byte) ([]byte, error) {
-	var req pluginapi.RequestInterceptRequest
+	var req fleetRequestInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -483,39 +488,54 @@ func interceptAfter(raw []byte) ([]byte, error) {
 	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
 }
 
-func requestDenial(req pluginapi.RequestInterceptRequest) ([]byte, bool, error) {
-	if raw, hit, err := terminateUnusable(req); hit || err != nil {
-		return raw, hit, err
-	}
-	if grantAllowsRequest(req.AuthenticatedPrincipalHash, req.Model, req.RequestedModel) {
-		return nil, false, nil
+func requestDenial(req fleetRequestInterceptRequest) ([]byte, bool, error) {
+	statusCode, responseBody := http.StatusForbidden, deniedModelBody
+	if req.AuthenticatedPrincipalHash == nil {
+		statusCode = http.StatusServiceUnavailable
+		responseBody = []byte(`{"error":{"message":"Install the matching CLIProxyAPI host and Fleet plugin together.","type":"server_error","code":"fleet_host_upgrade_required"}}`)
+	} else {
+		if raw, hit, err := terminateUnusable(req.RequestInterceptRequest); hit || err != nil {
+			return raw, hit, err
+		}
+		if grantAllowsRequest(*req.AuthenticatedPrincipalHash, req.Model, req.RequestedModel) {
+			return nil, false, nil
+		}
 	}
 	raw, err := okEnvelope(pluginapi.RequestInterceptResponse{
 		Headers:         req.Headers,
 		Body:            req.Body,
 		Terminate:       true,
-		StatusCode:      http.StatusForbidden,
+		StatusCode:      statusCode,
 		ResponseHeaders: http.Header{"Content-Type": []string{"application/json"}},
-		ResponseBody:    deniedModelBody,
+		ResponseBody:    responseBody,
 	})
 	return raw, true, err
 }
 
 func interceptModelsResponse(raw []byte) ([]byte, error) {
-	var req pluginapi.ResponseInterceptRequest
+	var req struct {
+		pluginapi.ResponseInterceptRequest
+		AuthenticatedPrincipalHash *string
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if !req.ModelCatalog {
-		return okEnvelope(pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: req.Body})
+	resp := pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: req.Body}
+	catalog := req.ModelCatalog
+	if req.AuthenticatedPrincipalHash == nil && req.Model == "" && req.RequestedModel == "" {
+		// Older hosts leave both model fields empty when intercepting a catalog.
+		catalog = true
 	}
-	g, err := grantForHash(req.AuthenticatedPrincipalHash)
-	allow := func(id string) bool { return allowServedModel(id, g) }
-	if err != nil {
-		allow = func(string) bool { return false }
+	if catalog {
+		allow := func(string) bool { return false }
+		if req.AuthenticatedPrincipalHash != nil {
+			if grant, err := grantForHash(*req.AuthenticatedPrincipalHash); err == nil {
+				allow = func(id string) bool { return allowServedModel(id, grant) }
+			}
+		}
+		resp.Body = filterModelList(req.Body, req.SourceFormat, allow)
 	}
-	body := filterModelList(req.Body, req.SourceFormat, allow)
-	return okEnvelope(pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: body})
+	return okEnvelope(resp)
 }
 
 // ---------------------------------------------------------------------------

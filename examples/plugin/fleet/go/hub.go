@@ -29,6 +29,7 @@ import (
 const (
 	pxpipeProxyURL      = "http://127.0.0.1:47821"
 	pxpipeConfigPath    = ".config/pxpipe/config.json"
+	pxpipeRemovalsFile  = "fleet-pending-removals.json"
 	legacyFleetProvider = "fleet-router"
 	legacyFleetModel    = "cpa router"
 )
@@ -329,14 +330,9 @@ func pxpipeScope() ([]string, string) {
 	return []string{"claude-fable-5"}, "default"
 }
 
-var pxpipeScopeWrites struct {
-	sync.Mutex
-	pendingRemovals []string
-}
+var pxpipeScopeMu sync.Mutex
 
-func writePxpipeScope(models []string) error {
-	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, pxpipeConfigPath)
+func writePxpipeScope(path string, models []string) error {
 	doc := map[string]json.RawMessage{}
 	if existing, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(existing, &doc); err != nil {
@@ -348,9 +344,6 @@ func writePxpipeScope(models []string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	encodedModels, err := json.Marshal(models)
 	if err != nil {
 		return err
@@ -360,7 +353,15 @@ func writePxpipeScope(models []string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "pxpipe-config-*.tmp")
+	return replacePxpipeFile(path, raw)
+}
+
+func replacePxpipeFile(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".fleet-pxpipe-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -374,6 +375,36 @@ func writePxpipeScope(models []string) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func readPxpipeRemovals(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var removals []string
+	if err := json.Unmarshal(raw, &removals); err != nil {
+		return nil, err
+	}
+	return removals, nil
+}
+
+func writePxpipeRemovals(path string, removals []string) error {
+	if len(removals) == 0 {
+		err := os.Remove(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	raw, err := json.Marshal(removals)
+	if err != nil {
+		return err
+	}
+	return replacePxpipeFile(path, raw)
 }
 
 func pxpipeBaseID(id string) string {
@@ -473,40 +504,10 @@ func pxpipeScopeSet(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil || req.Models == nil {
 		return jsonResp(map[string]string{"error": "invalid_body"}, http.StatusBadRequest)
 	}
-	pxpipeScopeWrites.Lock()
-	defer pxpipeScopeWrites.Unlock()
+	pxpipeScopeMu.Lock()
+	defer pxpipeScopeMu.Unlock()
 	before, _ := pxpipeScope()
-	if err := writePxpipeScope(req.Models); err != nil {
-		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
-	}
-	want := map[string]bool{}
-	for _, m := range req.Models {
-		want[m] = true
-	}
-	// The file is already committed for the shim. Retain any removals the live
-	// dashboard rejected, since they won't be discoverable from the new file.
-	removals := append(pxpipeScopeWrites.pendingRemovals, before...)
-	slices.Sort(removals)
-	pxpipeScopeWrites.pendingRemovals = nil
-	for _, m := range slices.Compact(removals) {
-		if !want[m] {
-			if err := pushPxpipeModel(m, false); err != nil {
-				pxpipeScopeWrites.pendingRemovals = append(pxpipeScopeWrites.pendingRemovals, m)
-			}
-		}
-	}
-	pushErrs := slices.Clone(pxpipeScopeWrites.pendingRemovals)
-	for _, m := range req.Models {
-		if err := pushPxpipeModel(m, true); err != nil {
-			pushErrs = append(pushErrs, m)
-		}
-	}
-	out := map[string]any{"scope": req.Models, "persisted": true}
-	if len(pushErrs) > 0 {
-		out["live_push_failed"] = pushErrs
-		return jsonResp(out, http.StatusBadGateway)
-	}
-	return jsonResp(out, http.StatusOK)
+	return applyPxpipeScope(req.Models, before, req.Models)
 }
 
 // pxpipeScopeToggle flips one base-model entry in the shared pxpipe scope.
@@ -518,8 +519,8 @@ func pxpipeScopeToggle(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil || strings.TrimSpace(req.Model) == "" {
 		return jsonResp(map[string]string{"error": "invalid_body"}, http.StatusBadRequest)
 	}
-	pxpipeScopeWrites.Lock()
-	defer pxpipeScopeWrites.Unlock()
+	pxpipeScopeMu.Lock()
+	defer pxpipeScopeMu.Unlock()
 	scope, _ := pxpipeScope()
 	set := map[string]bool{}
 	for _, m := range scope {
@@ -535,16 +536,70 @@ func pxpipeScopeToggle(raw []byte) ([]byte, error) {
 	for m := range set {
 		next = append(next, m)
 	}
-	if err := writePxpipeScope(next); err != nil {
+	slices.Sort(next)
+	if req.On {
+		return applyPxpipeScope(next, nil, []string{key})
+	}
+	return applyPxpipeScope(next, []string{key}, nil)
+}
+
+// applyPxpipeScope writes removal intent before changing the shared scope.
+// The dashboard receives idempotent on/off requests, so an interrupted relay
+// can be retried from disk on the next scope edit.
+func applyPxpipeScope(models, removalCandidates, enable []string) ([]byte, error) {
+	home, _ := os.UserHomeDir()
+	configPath := filepath.Join(home, pxpipeConfigPath)
+	journalPath := filepath.Join(filepath.Dir(configPath), pxpipeRemovalsFile)
+	pending, err := readPxpipeRemovals(journalPath)
+	if err != nil {
 		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
 	}
-	pxpipeScopeWrites.pendingRemovals = slices.DeleteFunc(pxpipeScopeWrites.pendingRemovals, func(model string) bool { return model == key })
-	out := map[string]any{"scope": next, "persisted": true}
-	if err := pushPxpipeModel(key, req.On); err != nil {
-		if !req.On {
-			pxpipeScopeWrites.pendingRemovals = append(pxpipeScopeWrites.pendingRemovals, key)
+	wanted := make(map[string]bool, len(models))
+	for _, model := range models {
+		wanted[model] = true
+	}
+	removals := slices.Clone(pending)
+	for _, model := range removalCandidates {
+		if !wanted[model] {
+			removals = append(removals, model)
 		}
-		out["live_push_failed"] = []string{key}
+	}
+	slices.Sort(removals)
+	removals = slices.Compact(removals)
+	if !slices.Equal(removals, pending) {
+		if err := writePxpipeRemovals(journalPath, removals); err != nil {
+			return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
+		}
+	}
+	if err := writePxpipeScope(configPath, models); err != nil {
+		return jsonResp(map[string]string{"error": err.Error()}, http.StatusInternalServerError)
+	}
+
+	var remaining []string
+	for _, model := range removals {
+		if !wanted[model] {
+			if err := pushPxpipeModel(model, false); err != nil {
+				remaining = append(remaining, model)
+			}
+		}
+	}
+	failed := slices.Clone(remaining)
+	for _, model := range enable {
+		if err := pushPxpipeModel(model, true); err != nil {
+			failed = append(failed, model)
+		}
+	}
+	out := map[string]any{"scope": models, "persisted": true}
+	if len(failed) > 0 {
+		out["live_push_failed"] = failed
+	}
+	if !slices.Equal(removals, remaining) {
+		if err := writePxpipeRemovals(journalPath, remaining); err != nil {
+			out["error"] = err.Error()
+			return jsonResp(out, http.StatusInternalServerError)
+		}
+	}
+	if len(failed) > 0 {
 		return jsonResp(out, http.StatusBadGateway)
 	}
 	return jsonResp(out, http.StatusOK)

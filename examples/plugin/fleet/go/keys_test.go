@@ -190,6 +190,42 @@ func TestInterceptDeniesOutOfGrant(t *testing.T) {
 	}
 }
 
+func TestInterceptRejectsOldHostAndPreservesAnonymousExecution(t *testing.T) {
+	useGrantTestStore(t)
+	const secret = "test-scoped-key"
+	grant := fleetKeyGrant{ID: "k_scoped", KeyHash: hashSecret(secret), Mode: grantModeList, Models: []string{"allowed"}}
+	if err := saveGrantStore(fleetKeyStore{Grants: []fleetKeyGrant{grant}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter} {
+		t.Run(method, func(t *testing.T) {
+			legacy := map[string]any{
+				"SourceFormat": "openai",
+				"Model":        "excluded",
+				"Headers":      http.Header{"Authorization": {"Bearer " + secret}},
+			}
+			env := callMethod(t, method, legacy)
+			var denied pluginapi.RequestInterceptResponse
+			if !env.OK || json.Unmarshal(env.Result, &denied) != nil {
+				t.Fatalf("invalid interceptor response: %+v", env)
+			}
+			if !denied.Terminate || denied.StatusCode != http.StatusServiceUnavailable ||
+				!strings.Contains(string(denied.ResponseBody), "fleet_host_upgrade_required") {
+				t.Fatalf("old host response = %d %s, terminate=%v", denied.StatusCode, denied.ResponseBody, denied.Terminate)
+			}
+
+			anonymous := pluginapi.RequestInterceptRequest{
+				SourceFormat: "openai",
+				Model:        "excluded",
+				Headers:      http.Header{"Authorization": {"Bearer " + secret}},
+			}
+			if resp := runIntercept(t, method, anonymous); resp.Terminate {
+				t.Fatalf("paired host's anonymous request terminated: %d %s", resp.StatusCode, resp.ResponseBody)
+			}
+		})
+	}
+}
+
 func runCatalogIntercept(t *testing.T, req pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
 	t.Helper()
 	raw, err := json.Marshal(req)
@@ -255,6 +291,39 @@ func TestModelsResponseInterceptFilters(t *testing.T) {
 			})
 			if string(resp.Body) != tc.want {
 				t.Fatalf("filtered catalog = %s, want %s", resp.Body, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelCatalogSuppressesOldHostAndPreservesAnonymousListing(t *testing.T) {
+	useGrantTestStore(t)
+	for _, tc := range []struct {
+		name   string
+		format string
+		body   string
+		want   string
+	}{
+		{"OpenAI", "openai", `{"object":"list","data":[{"id":"restricted"}]}`, `{"data":[],"object":"list"}`},
+		{"Claude", "claude", `{"data":[{"id":"restricted"}],"has_more":false,"first_id":"restricted","last_id":"restricted"}`, `{"data":[],"first_id":"","has_more":false,"last_id":""}`},
+		{"Gemini", "gemini", `{"models":[{"name":"models/restricted"}]}`, `{"models":[]}`},
+		{"Codex", "openai", `{"models":[{"slug":"restricted"}]}`, `{"models":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := map[string]any{"SourceFormat": tc.format, "Body": []byte(tc.body)}
+			env := callMethod(t, pluginabi.MethodResponseInterceptAfter, legacy)
+			var resp pluginapi.ResponseInterceptResponse
+			if !env.OK || json.Unmarshal(env.Result, &resp) != nil {
+				t.Fatalf("invalid interceptor response: %+v", env)
+			}
+			if string(resp.Body) != tc.want {
+				t.Fatalf("old host exposed catalog %s, want %s", resp.Body, tc.want)
+			}
+			resp = runCatalogIntercept(t, pluginapi.ResponseInterceptRequest{
+				SourceFormat: tc.format, ModelCatalog: true, Body: []byte(tc.body),
+			})
+			if string(resp.Body) != tc.body {
+				t.Fatalf("paired host's anonymous catalog changed: %s", resp.Body)
 			}
 		})
 	}

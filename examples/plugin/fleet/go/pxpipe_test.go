@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -86,12 +87,7 @@ func TestPxpipeScopeSetRetriesFailedRemoval(t *testing.T) {
 		}
 	}
 	originalHostHTTP := hostHTTP
-	t.Cleanup(func() {
-		hostHTTP = originalHostHTTP
-		pxpipeScopeWrites.Lock()
-		pxpipeScopeWrites.pendingRemovals = nil
-		pxpipeScopeWrites.Unlock()
-	})
+	t.Cleanup(func() { hostHTTP = originalHostHTTP })
 
 	type change struct {
 		Model string `json:"model"`
@@ -146,6 +142,73 @@ func TestPxpipeScopeSetRetriesFailedRemoval(t *testing.T) {
 		t.Fatalf("toggle: got %d %s, want 200", resp.StatusCode, resp.Body)
 	}
 	checkConfig([]string{"fixture-c"})
+}
+
+func TestPxpipeScopeRemovalSurvivesProcessExit(t *testing.T) {
+	const childEnv = "FLEET_TEST_PXPIPE_INTERRUPTED_RELAY"
+	const interrupted = 23
+	const removal = `{"model":"fixture-a","on":false}`
+	if os.Getenv(childEnv) == "1" {
+		hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+			if req.URL != pxpipeProxyURL+"/fragments/models" || string(req.Body) != removal {
+				t.Fatalf("unexpected relay before exit: %s %s", req.URL, req.Body)
+			}
+			os.Exit(interrupted)
+			return nil, nil
+		}
+		postPxpipeManagement(t, "scope", `{"models":[]}`)
+		t.Fatal("expected subprocess to exit during the relay")
+	}
+
+	path := writeTestPxpipeConfig(t, `{"models":["fixture-a"],"extra":{"enabled":true}}`)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(bin, "-test.run=^TestPxpipeScopeRemovalSurvivesProcessExit$")
+	child.Env = append(os.Environ(), childEnv+"=1")
+	if output, err := child.CombinedOutput(); child.ProcessState == nil || child.ProcessState.ExitCode() != interrupted {
+		t.Fatalf("expected relay interruption, got %v\n%s", err, output)
+	}
+	if scope, source := pxpipeScope(); source != "config.json" || scope == nil || len(scope) != 0 {
+		t.Fatalf("before retry, persisted scope = %v (%s), want [] from config.json", scope, source)
+	}
+
+	originalHostHTTP := hostHTTP
+	t.Cleanup(func() { hostHTTP = originalHostHTTP })
+	var pushes []string
+	fail := true
+	hostHTTP = func(req pluginapi.HTTPRequest) (*pluginapi.HTTPResponse, error) {
+		pushes = append(pushes, string(req.Body))
+		if fail {
+			return nil, errors.New("dashboard unavailable")
+		}
+		return &pluginapi.HTTPResponse{StatusCode: http.StatusNoContent}, nil
+	}
+	resp := postPxpipeManagement(t, "scope", `{"models":[]}`)
+	if resp.StatusCode != http.StatusBadGateway || !slices.Equal(pushes, []string{removal}) {
+		t.Fatalf("offline retry after exit got %d %s with pushes %v", resp.StatusCode, resp.Body, pushes)
+	}
+
+	fail, pushes = false, nil
+	resp = postPxpipeManagement(t, "scope/toggle", `{"model":"fixture-b","on":true}`)
+	if resp.StatusCode != http.StatusOK || !slices.Equal(pushes, []string{removal, `{"model":"fixture-b","on":true}`}) {
+		t.Fatalf("recovered dashboard got %d %s with pushes %v", resp.StatusCode, resp.Body, pushes)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), pxpipeRemovalsFile)); !os.IsNotExist(err) {
+		t.Fatalf("reconciled removal journal still present or unreadable: %v", err)
+	}
+	var config map[string]json.RawMessage
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	if string(config["models"]) != `["fixture-b"]` || string(config["extra"]) != `{"enabled":true}` {
+		t.Fatalf("reconciled scope config = %s", raw)
+	}
 }
 
 func TestPxpipeScopeUsesShimDisabledValues(t *testing.T) {

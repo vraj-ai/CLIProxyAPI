@@ -60,13 +60,27 @@ plugins:
 
 ## Build (macOS)
 
-Run these commands from the CLIProxyAPI checkout root.
+Build the CLIProxyAPI host and Fleet plugin from the same Fleet fork checkout.
+The plugin requires the authenticated principal field supplied by its matching
+host. With an older host, Fleet returns HTTP 503 for intercepted model requests
+and hides models from the catalog.
+
+Run these commands from the CLIProxyAPI checkout root to prepare both files.
 
 ```bash
-mkdir -p ~/.cli-proxy-api/plugins/darwin/$(go env GOARCH)
+build_dir="$(mktemp -d "${TMPDIR:-/tmp}/fleet-proxy.XXXXXXXX")"
+go build -o "$build_dir/cli-proxy-api" ./cmd/server
 go -C examples/plugin/fleet/go build -buildmode=c-shared \
-  -o ~/.cli-proxy-api/plugins/darwin/$(go env GOARCH)/fleet.dylib .
-rm -f ~/.cli-proxy-api/plugins/darwin/$(go env GOARCH)/fleet.h
+  -o "$build_dir/fleet.dylib" .
 ```
 
-Then restart: `launchctl kickstart -k gui/$(id -u)/com.vraj.cliproxyapi`.
+During an approved maintenance window, stop the proxy and install both files
+before starting it again.
+
+```bash
+proxy_dir="$HOME/.cli-proxy-api"
+plugin_dir="$proxy_dir/plugins/darwin/$(go env GOARCH)"
+mkdir -p "$proxy_dir/bin" "$plugin_dir"
+install -m 0755 "$build_dir/cli-proxy-api" "$proxy_dir/bin/cli-proxy-api"
+install -m 0755 "$build_dir/fleet.dylib" "$plugin_dir/fleet.dylib"
+```
